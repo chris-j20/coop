@@ -234,7 +234,7 @@ test("an existing proposal's controls stay below newer activity and manual compl
   assert.equal(events.at(-1).value.editable, true)
   assert.equal(events.at(-1).at, "")
 
-  const action = makeAction(item, { kind: "reply", body: "Handled outside Codigest.", basis: item.basis })
+  const action = makeAction(item, { kind: "reply", body: "Handled outside coop.", basis: item.basis })
   assert.throws(() => finishManually({ ...action, status: "claimed" }), /no longer available/)
   const finished = finishManually({ ...action, assignedTo: "user" })
   assert.equal(finished.status, "done")
@@ -243,7 +243,7 @@ test("an existing proposal's controls stay below newer activity and manual compl
   assert.deepEqual(pendingRecommendations(item, [finished]), [])
   const history = conversationEntries(item, [finished], [])
   assert.equal(history.some((entry) => entry.type === "approval"), false)
-  assert.equal(history.find((entry) => entry.type === "outcome").value.body, "Handled outside Codigest.")
+  assert.equal(history.find((entry) => entry.type === "outcome").value.body, "Handled outside coop.")
 })
 
 test("a daily follow-up becomes due at 10 local time and stops at the inclusive end date", () => {
@@ -278,7 +278,7 @@ test("a daily follow-up becomes due at 10 local time and stops at the inclusive 
 })
 
 test("dataset commits stay local and only intentional changes create history", () => {
-  const folder = mkdtempSync(join(tmpdir(), "codigest-test-"))
+  const folder = mkdtempSync(join(tmpdir(), "coop-test-"))
   const store = openStore(folder)
   const git = (...args) => execFileSync("git", ["-C", folder, ...args], { encoding: "utf8" }).trim()
   try {
@@ -297,7 +297,7 @@ test("dataset commits stay local and only intentional changes create history", (
 })
 
 test("named inboxes isolate the same source IDs, actions, guidance and settings across reloads", () => {
-  const folder = mkdtempSync(join(tmpdir(), "codigest-inboxes-"))
+  const folder = mkdtempSync(join(tmpdir(), "coop-inboxes-"))
   let store = openStore(folder, { items: [first] })
   try {
     let inboxes = openInboxes(store)

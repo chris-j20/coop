@@ -1,6 +1,7 @@
 import express from "express"
 import { randomUUID, timingSafeEqual } from "node:crypto"
 import { mkdtempSync } from "node:fs"
+import { createServer } from "node:http"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -13,19 +14,20 @@ import { actionRecommendationId, isActiveAction, isCurrentAction, pendingContext
 const args = new Set(process.argv.slice(2))
 const demoMode = args.has("--demo")
 const dev = args.has("--dev")
-const port = Number(process.env.CODIGEST_PORT || (demoMode ? 4318 : 4337))
+const port = Number(process.env.COOP_PORT || (demoMode ? 4358 : 4357))
 const root = fileURLToPath(new URL("..", import.meta.url))
-const directory = demoMode ? mkdtempSync(join(tmpdir(), "codigest-demo-")) : process.env.CODIGEST_DATA_DIR || join(homedir(), ".local", "share", "codigest", "data")
+const directory = demoMode ? mkdtempSync(join(tmpdir(), "coop-demo-")) : process.env.COOP_DATA_DIR || join(homedir(), ".local", "share", "coop", "data")
 const store = openStore(directory, demoMode ? demo() : {})
 const inboxes = openInboxes(store)
 const app = express()
+const server = createServer(app)
 const api = express.Router()
 app.disable("x-powered-by")
 
 const localHosts = new Set(["localhost:" + port, "127.0.0.1:" + port])
-const tailnetHosts = new Set((process.env.CODIGEST_ALLOWED_HOSTS || "").toLowerCase().split(",").map((host) => host.trim()).filter(Boolean))
-const tailnetUser = process.env.CODIGEST_TAILSCALE_USER?.trim().toLowerCase()
-const password = process.env.CODIGEST_ACCESS_TOKEN || ""
+const tailnetHosts = new Set((process.env.COOP_ALLOWED_HOSTS || "").toLowerCase().split(",").map((host) => host.trim()).filter(Boolean))
+const tailnetUser = process.env.COOP_TAILSCALE_USER?.trim().toLowerCase()
+const password = process.env.COOP_ACCESS_TOKEN || ""
 const isMutation = (method) => !["GET", "HEAD", "OPTIONS"].includes(method)
 
 app.use((req, res, next) => {
@@ -39,20 +41,20 @@ app.use((req, res, next) => {
     const signedIn = tailnetUser && forwardedHost && req.get("x-forwarded-proto") === "https" &&
       req.get("tailscale-user-login")?.toLowerCase() === tailnetUser
     if (!signedIn) {
-      if (!password) return res.status(403).json({ error: "Open Codigest using your authorized Tailscale account." })
-      const expected = Buffer.from("Basic " + Buffer.from("codigest:" + password).toString("base64"))
+      if (!password) return res.status(403).json({ error: "Open coop using your authorized Tailscale account." })
+      const expected = Buffer.from("Basic " + Buffer.from("coop:" + password).toString("base64"))
       const actual = Buffer.from(req.get("authorization") || "")
       if (actual.length !== expected.length || !timingSafeEqual(expected, actual)) {
-        res.set("WWW-Authenticate", 'Basic realm="Codigest", charset="UTF-8"')
-        return res.status(401).send("Sign in to Codigest.")
+        res.set("WWW-Authenticate", 'Basic realm="coop", charset="UTF-8"')
+        return res.status(401).send("Sign in to coop.")
       }
     }
   }
   if (isMutation(req.method)) {
     const origin = req.get("origin")
     const expectedOrigin = (local ? "http://" : "https://") + host
-    if ((origin && origin !== expectedOrigin) || req.get("sec-fetch-site") === "cross-site" || req.get("x-codigest-client") !== "1") {
-      return res.status(403).json({ error: "Use the same-origin Codigest app or local CLI." })
+    if ((origin && origin !== expectedOrigin) || req.get("sec-fetch-site") === "cross-site" || req.get("x-coop-client") !== "1") {
+      return res.status(403).json({ error: "Use the same-origin coop app or local CLI." })
     }
   }
   res.set({ "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" })
@@ -65,7 +67,7 @@ app.use("/api", express.json({ limit: "8mb" }), api)
 api.get("/inboxes", (_, res) => res.json({ inboxes: inboxes.list() }))
 api.post("/inboxes", (req, res) => res.status(201).json(inboxes.create(req.body?.name)))
 api.use((req, res, next) => {
-  const inbox = inboxes.get(req.get("X-Codigest-Inbox"))
+  const inbox = inboxes.get(req.get("X-Coop-Inbox"))
   if (!inbox) return res.status(404).json({ error: "Unknown inbox. Check its ID and try again." })
   req.inbox = inbox
   next()
@@ -282,10 +284,10 @@ api.post("/queue/:id/cancel", (req, res) => {
   res.json(status(req.inbox))
 })
 
-app.use("/api", (_, res) => res.status(404).json({ error: "Unknown Codigest endpoint." }))
+app.use("/api", (_, res) => res.status(404).json({ error: "Unknown coop endpoint." }))
 if (dev) {
-  const { createServer } = await import("vite")
-  const vite = await createServer({ root, server: { middlewareMode: true, allowedHosts: [...tailnetHosts] } })
+  const { createServer: createViteServer } = await import("vite")
+  const vite = await createViteServer({ root, server: { middlewareMode: true, hmr: { server }, allowedHosts: [...tailnetHosts] } })
   app.use(vite.middlewares)
 } else {
   app.use(express.static(join(root, "dist"), { dotfiles: "deny" }))
@@ -295,7 +297,7 @@ if (dev) {
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error)
   if (!error.status) console.error(error.message)
-  res.status(error.status || 500).json({ error: error.status ? error.message : "Codigest could not save the update. Check the server log." })
+  res.status(error.status || 500).json({ error: error.status ? error.message : "coop could not save the update. Check the server log." })
 })
 
 const startedAt = now()
@@ -316,8 +318,8 @@ function tick() {
 }
 tick()
 const interval = setInterval(tick, 15_000)
-const server = app.listen(port, "127.0.0.1")
-server.on("listening", () => console.log("Codigest at http://127.0.0.1:" + port + (demoMode ? " (demo)" : "")))
+server.listen(port, "127.0.0.1")
+server.on("listening", () => console.log("coop at http://127.0.0.1:" + port + (demoMode ? " (demo)" : "")))
 server.on("error", (error) => { console.error(error.message); process.exitCode = 1; clearInterval(interval); store.close() })
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
   clearInterval(interval)

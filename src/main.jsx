@@ -28,6 +28,8 @@ const actionStatuses = {
 const manualStatus = ["Done manually", "green"]
 const dispositions = ["Must act", "Can contribute", "FYI", "Ignored"]
 const processedDispositions = dispositions.slice(1)
+const allInboxes = { id: ":all", name: "All inboxes" }
+const inboxColors = ["#e98b7c", "#7da9ed", "#79c79b", "#ad96e5", "#ddc153", "#e8a66c", "#df8cb8", "#72c4c6"]
 const timeOnly = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const dateTime = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })
 const compactViewport = window.matchMedia("(max-width: 720px)")
@@ -82,18 +84,20 @@ function MarkdownText({ children }) {
 
 async function api(path, { method = "GET", body, inbox } = {}) {
   const response = await fetch("/api/" + path, {
-    method, headers: { "Content-Type": "application/json", "X-Codigest-Client": "1", ...(inbox ? { "X-Codigest-Inbox": inbox } : {}) },
+    method, headers: { "Content-Type": "application/json", "X-Coop-Client": "1", ...(inbox ? { "X-Coop-Inbox": inbox } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) {
     const result = await response.json().catch(() => ({}))
-    throw new Error(result.error || "Codigest could not finish the request.")
+    throw new Error(result.error || "coop could not finish the request.")
   }
   return response.json()
 }
 
-function visibleItem(item, queue) {
-  const values = { ...item, ...item.overrides }
+const itemKey = (inboxId, id) => `${inboxId}/item/${id}`
+
+function visibleItem(item, queue, inbox) {
+  const values = { ...item, ...item.overrides, inbox, key: itemKey(inbox.id, item.id) }
   values.person ||= item.recipient
   values.themeLabels = [...new Set([values.theme, ...(item.themes || [])].filter(Boolean))]
   values.sourceIds = [...new Set([item.source, ...item.messages.map((message) => message.source), ...item.findings.map((finding) => finding.source)])]
@@ -166,24 +170,32 @@ function Choice({ label, value, onChange, options, compact = true }) {
   </Select>
 }
 
-function Row({ item, state, selected, onSelect, queueAction, reviewReply, departure }) {
+function Row({ item, queue, selected, onSelect, queueAction, reviewReply, departure, showInbox, showColor }) {
   const label = reviewReply ? ["Awaiting review", "indigo"]
-    : queueAction ? (queueAction.completedBy === "user" ? manualStatus : actionStatuses[queueAction.status]) : workLabel(item, state.queue)
+    : queueAction ? (queueAction.completedBy === "user" ? manualStatus : actionStatuses[queueAction.status]) : workLabel(item, queue)
   const title = queueAction?.title || item.title
   const context = queueAction ? [queueAction.title ? item.title : "", queueAction.recipient || (queueAction.nextRunAt ? "Next " + dateLabel(queueAction.nextRunAt) : "")].filter(Boolean)
     : reviewReply ? [reviewReply.body.slice(0, 160)] : [item.person || names[item.source], ...item.themeLabels]
   const text = <span className="row-text"><span className="row-title">{title}</span>
     <span className="row-context">{context.join(" · ")}</span>
   </span>
-  return <div className={"item-row" + (departure ? " departed-row" : "") + (selected ? " selected" : "")}>
+  return <div className={"item-row" + (showColor ? " inbox-row" : "") + (departure ? " departed-row" : "") + (selected ? " selected" : "")}
+    style={showColor ? { "--inbox-color": item.inbox.color } : undefined} title={showInbox ? item.inbox.name : undefined}>
     <SourceLink source={item.source} url={item.sourceUrl} compact />
     <button type="button" className="row-select" onClick={onSelect} aria-pressed={selected}>
+      {showInbox && <span className="sr-only">{item.inbox.name} inbox</span>}
       {text}
       <span className="row-badges">{departure
         ? <Badge variant="secondary" className={"state-badge departure-marker tone-" + ((departure === "Completed" || departure === "Done manually") ? "green" : departure === "Dismissed" ? "muted" : "indigo")}>{departure}</Badge>
         : <><Status value={priority(item)} /><Status value={label} /></>}</span>
     </button>
   </div>
+}
+
+function InboxName({ inbox }) {
+  return <span className="inbox-name">{inbox.color && <span className="inbox-color" style={{ backgroundColor: inbox.color }} aria-hidden="true" />}
+    <span>{inbox.name}</span>
+  </span>
 }
 
 function InboxSwitcher({ inbox, inboxes, onSelect, onCreate, disabled }) {
@@ -205,7 +217,8 @@ function InboxSwitcher({ inbox, inboxes, onSelect, onCreate, disabled }) {
     }}>
       <SelectTrigger size="sm" className="inbox-switcher" aria-label="Switch inbox" title={inbox.name}><SelectValue /></SelectTrigger>
       <SelectContent position="popper" align="start">
-        {inboxes.map(({ id, name }) => <SelectItem key={id} value={id}>{name}</SelectItem>)}
+        {inboxes.length > 1 && <SelectItem value={allInboxes.id}>{allInboxes.name}</SelectItem>}
+        {inboxes.map((entry) => <SelectItem key={entry.id} value={entry.id} textValue={entry.name}><InboxName inbox={entry} /></SelectItem>)}
         <SelectItem value=":new"><Plus size={14} /> New inbox</SelectItem>
       </SelectContent>
     </Select>
@@ -222,16 +235,17 @@ function InboxSwitcher({ inbox, inboxes, onSelect, onCreate, disabled }) {
   </>
 }
 
-function AddDialog({ onAdd }) {
+function AddDialog({ inbox, inboxOptions, onAdd }) {
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [inboxId, setInboxId] = useState(inbox.id)
   async function submit(event) {
     event.preventDefault()
     const text = new FormData(event.currentTarget).get("text").trim()
     if (!text || saving) return
     setSaving(true)
     try {
-      await onAdd({ text })
+      await onAdd(inboxId, { text })
       setOpen(false)
     } catch {} finally { setSaving(false) }
   }
@@ -240,6 +254,7 @@ function AddDialog({ onAdd }) {
     <DialogContent>
       <DialogHeader><DialogTitle>New item</DialogTitle><DialogDescription className="sr-only">Capture a note for your inbox.</DialogDescription></DialogHeader>
       <form className="field-form" onSubmit={submit}>
+        {inboxOptions.length > 0 && <label>Inbox<Choice label="Inbox" value={inboxId} onChange={setInboxId} options={inboxOptions} compact={false} /></label>}
         <Textarea name="text" aria-label="What needs doing?" placeholder="What needs doing?" className="draft" required maxLength={3000} autoFocus />
         <DialogFooter><Button disabled={saving} type="submit">Add item</Button></DialogFooter>
       </form>
@@ -276,13 +291,15 @@ function TriageDialog({ item, onChange }) {
   </Dialog>
 }
 
-function SettingsDialog({ settings, onSave, demo }) {
+function SettingsDialog({ inbox, inboxOptions, states, onSave, demo }) {
   const [open, setOpen] = useState(false)
+  const [inboxId, setInboxId] = useState(inbox.id)
+  const { settings } = states.get(inboxId)
   async function submit(event) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
     try {
-      await onSave({ days: Number(data.get("days")), minutes: Number(data.get("minutes")) })
+      await onSave(inboxId, { days: Number(data.get("days")), minutes: Number(data.get("minutes")) })
       setOpen(false)
     } catch {}
   }
@@ -290,7 +307,8 @@ function SettingsDialog({ settings, onSave, demo }) {
     <DialogTrigger asChild><Button size="icon-sm" variant="ghost" aria-label="Settings" title="Settings"><Settings2 /></Button></DialogTrigger>
     <DialogContent>
       <DialogHeader><DialogTitle>Review settings</DialogTitle><DialogDescription>{demo ? "These settings are stored in this demo session." : "Agents use these settings when they check for review requests."}</DialogDescription></DialogHeader>
-      <form className="field-form" onSubmit={submit}>
+      <form className="field-form" key={inboxId} onSubmit={submit}>
+        {inboxOptions.length > 0 && <label>Inbox<Choice label="Inbox" value={inboxId} onChange={setInboxId} options={inboxOptions} compact={false} /></label>}
         <label>Initial lookback in days<Input name="days" type="number" required min="1" max="365" defaultValue={settings.days} /></label>
         <label>Request a review every N minutes<Input name="minutes" type="number" required min="0" max="1440" defaultValue={settings.minutes} /><small>Use 0 to request reviews manually.</small></label>
         <DialogFooter><Button type="submit">Save settings</Button></DialogFooter>
@@ -299,11 +317,11 @@ function SettingsDialog({ settings, onSave, demo }) {
   </Dialog>
 }
 
-function CodigestMessage({ label, at, children }) {
+function CoopMessage({ label, at, children }) {
   return <div className="proposal-message">
     <span className="brand-mark proposal-avatar" aria-hidden="true"><Inbox size={14} strokeWidth={2} /></span>
     <div className="proposal-content">
-      <h3 className="proposal-author">Codigest {label && <span>{label}</span>} {at && <time dateTime={at}>{dateLabel(at)}</time>}</h3>
+      <h3 className="proposal-author">coop {label && <span>{label}</span>} {at && <time dateTime={at}>{dateLabel(at)}</time>}</h3>
       {children}
     </div>
   </div>
@@ -374,7 +392,7 @@ function Recommendation({ itemId, entry, at, approve, completeManual, notify, ed
       {reply && <Button size="sm" variant="outline" onClick={copy}><Copy /> Copy</Button>}
       <Button size="sm" disabled={submitting || (reply && !draft.trim())} onClick={() => void submit()}>
         {reply ? <><Send /> {entry.retryActionId ? "Queue send again" : "Queue send"}</>
-          : entry.schedule ? <><CalendarClock /> Accept schedule</> : <><Bot /> Assign to Codigest</>}
+          : entry.schedule ? <><CalendarClock /> Accept schedule</> : <><Bot /> Assign to coop</>}
       </Button>
       <Button size="sm" variant="ghost" title={reply ? "Record that you sent this yourself" : undefined}
         disabled={submitting || (reply && !draft.trim())} onClick={() => void submit(true)}><UserRound /> {reply ? "Done" : "Mark done manually"}</Button>
@@ -390,7 +408,7 @@ function ActionMetadata({ action, at, manual }) {
   const Icon = manual ? UserRound : Bot
   return <div className="action-card-meta assignment-meta">
     <Icon aria-hidden="true" />
-    {!manual && <span>Assigned to Codigest</span>}
+    {!manual && <span>Assigned to coop</span>}
     {at && <time dateTime={at}>{dateLabel(at)}</time>}
     <Status value={manual ? manualStatus : isActiveAction(action) ? actionStatuses[action.status] : actionStatuses.approved} />
   </div>
@@ -441,7 +459,7 @@ function ConversationTimeline({ item, events, onReply, awaitingReview, guidance,
       setRemember(false)
     } catch {} finally { setSaving(false) }
   }
-  return <section className="detail-section context-thread" aria-label="Conversation with Codigest">
+  return <section className="detail-section context-thread" aria-label="Conversation with coop">
     {events.map(({ type, id, at, value }) => {
       if (type === "proposal" || type === "retry") return <Recommendation key={id} itemId={item.id} at={at}
         entry={value.entry} editable={value.editable} approve={approve} completeManual={completeManual} notify={notify}
@@ -450,31 +468,31 @@ function ConversationTimeline({ item, events, onReply, awaitingReview, guidance,
         <div className="message-header"><SourceLink source={value.source} url={value.url} compact /><strong>{value.author}</strong><time dateTime={at}>{dateLabel(at)}</time></div>
         {value.body && <div className="source-quote"><MarkdownText>{value.body}</MarkdownText></div>}
       </div>
-      if (type === "investigation") return <CodigestMessage key={id} label="Investigation" at={at}>
+      if (type === "investigation") return <CoopMessage key={id} label="Investigation" at={at}>
         <ul className="findings">{value.map((finding, index) => <li key={index}>
           <SourceLink source={finding.source} url={finding.url} compact /><MarkdownText>{finding.text}</MarkdownText>
         </li>)}</ul>
-      </CodigestMessage>
-      if (type === "subtasks") return <CodigestMessage key={id} label="Subtasks" at={at}>
+      </CoopMessage>
+      if (type === "subtasks") return <CoopMessage key={id} label="Subtasks" at={at}>
         <ul className="subtasks">{value.map((task) => <li key={task.id}>
           <label><input type="checkbox" checked={task.done} onChange={(event) => void updateItem({ subtask: { id: task.id, done: event.target.checked } }).catch(() => {})} /><span>{task.title}</span></label>
         </li>)}</ul>
-      </CodigestMessage>
-      if (type === "resolution") return <CodigestMessage key={id} label="Resolved at source" at={at}>
+      </CoopMessage>
+      if (type === "resolution") return <CoopMessage key={id} label="Resolved at source" at={at}>
         <div className="resolution"><CheckCircle2 size={15} /><MarkdownText>{value}</MarkdownText></div>
-      </CodigestMessage>
+      </CoopMessage>
       if (type === "activity") return <div className="timeline-activity" key={id}>
         <span>{value}</span>{at && <time dateTime={at}>{dateLabel(at)}</time>}
       </div>
       if (type === "approval") return <ActionCard key={id} action={value} at={at} cancel={cancel} completeQueued={completeQueued} />
       if (type === "outcome" && value.completedBy === "user") return <ActionCard key={id} action={value} at={at} manual />
-      if (type === "outcome") return <CodigestMessage key={id} label={actionStatuses[value.status]?.[0] || "Agent result"} at={at}>
+      if (type === "outcome") return <CoopMessage key={id} label={actionStatuses[value.status]?.[0] || "Agent result"} at={at}>
         <div className="source-quote">
           {value.title && <strong className="proposal-title">{value.title}</strong>}
           {value.result && <MarkdownText>{value.result}</MarkdownText>}
         </div>
-      </CodigestMessage>
-      if (type === "agent-reply") return <CodigestMessage key={id} at={at}><div className="source-quote proposal-bubble context-bubble">{value}</div></CodigestMessage>
+      </CoopMessage>
+      if (type === "agent-reply") return <CoopMessage key={id} at={at}><div className="source-quote proposal-bubble context-bubble">{value}</div></CoopMessage>
       return <div key={id} className="context-message context-message-outgoing">
         <div className="message-header"><strong>You</strong><time dateTime={at}>{dateLabel(at)}</time></div>
         <div className="source-quote context-bubble">{value.body}</div>
@@ -486,23 +504,23 @@ function ConversationTimeline({ item, events, onReply, awaitingReview, guidance,
       </div>
     })}
     <form className="context-form" onSubmit={submit}>
-      <Textarea name="reply" aria-label="Reply to Codigest" placeholder="Reply to Codigest…" required maxLength={4000}
+      <Textarea name="reply" aria-label="Reply to coop" placeholder="Reply to coop…" required maxLength={4000}
         value={body} onChange={(event) => setBody(event.target.value)} className="context-input" />
       {remember && <div className="field-form guidance-fields">
         <label>Message type<Input name="scope" placeholder="e.g. Zoho invoices" maxLength={120} required /></label>
-        <label>Guidance<Textarea name="guidance" placeholder="What should Codigest know next time?" maxLength={2000} required /></label>
+        <label>Guidance<Textarea name="guidance" placeholder="What should coop know next time?" maxLength={2000} required /></label>
       </div>}
       <div className="context-actions">
         <label><input type="checkbox" name="unresolved" /> Still unresolved</label>
         <label><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} /> Remember for similar messages</label>
-        <Button type="submit" size="sm" disabled={saving || !body.trim()}><Send /> Reply to Codigest</Button>
+        <Button type="submit" size="sm" disabled={saving || !body.trim()}><Send /> Reply to coop</Button>
       </div>
     </form>
     {awaitingReview && <p role="status" className="minor context-status">Awaiting agent review</p>}
   </section>
 }
 
-function Detail({ item, state, action, onBack, updateItem, approve, cancel, completeManual, completeQueued, notify, onReply }) {
+function Detail({ item, state, action, onBack, updateItem, approve, cancel, completeManual, completeQueued, notify, onReply, showInbox }) {
   const actions = state.queue.filter((entry) => entry.itemId === item.id)
   const awaitingReview = Boolean(pendingContextReply(item))
   const recommendations = action || item.closedAt ? [] : item.pending
@@ -512,7 +530,10 @@ function Detail({ item, state, action, onBack, updateItem, approve, cancel, comp
     <header className="detail-header">
       <Button variant="ghost" size="sm" className="detail-back" onClick={onBack}><ArrowLeft /> Back</Button>
       <div className="detail-heading">
-        <div><div className="eyeline"><SourceIcon source={item.source} /> {names[item.source]}{item.themeLabels.length > 0 && <><span className="bullet">·</span><span>{item.themeLabels.join(" · ")}</span></>}</div>
+        <div><div className="eyeline">
+          {showInbox && <><InboxName inbox={item.inbox} /><span className="bullet">·</span></>}
+          <SourceIcon source={item.source} /> {names[item.source]}{item.themeLabels.length > 0 && <><span className="bullet">·</span><span>{item.themeLabels.join(" · ")}</span></>}
+        </div>
           <h2>{item.title}</h2>
         </div>
         <SourceLink url={item.sourceUrl} source={item.source} />
@@ -541,9 +562,13 @@ function Detail({ item, state, action, onBack, updateItem, approve, cancel, comp
 }
 
 function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
-  const { defaultLayout, onLayoutChanged } = useDefaultLayout({ id: "codigest-workspace", onlySaveAfterUserInteractions: true })
+  const { defaultLayout, onLayoutChanged } = useDefaultLayout({ id: "coop-workspace", onlySaveAfterUserInteractions: true })
   const compact = useSyncExternalStore(subscribeViewport, () => compactViewport.matches)
-  const [state, setState] = useState(null)
+  const combined = inbox.id === allInboxes.id
+  const viewInboxes = combined ? inboxes : [inbox]
+  const [states, setStates] = useState(null)
+  const pollVersion = useRef(0)
+  const writes = useRef(0)
   const [page, setPage] = useState("Inbox")
   const [archiveExpanded, setArchiveExpanded] = useState(false)
   const [selection, setSelection] = useState(null)
@@ -556,13 +581,20 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
 
   useEffect(() => {
     let cancelled = false
-    const poll = () => api("state", { inbox: inbox.id }).then((data) => { if (!cancelled) setState(data) }).catch((error) => {
-      if (!cancelled) setFeedback({ text: error.message, error: true })
-    })
+    async function poll() {
+      if (writes.current) return
+      const version = ++pollVersion.current
+      try {
+        const entries = await Promise.all((combined ? inboxes : [inbox]).map(async ({ id }) => [id, await api("state", { inbox: id })]))
+        if (!cancelled && version === pollVersion.current) setStates(new Map(entries))
+      } catch (error) {
+        if (!cancelled && version === pollVersion.current) setFeedback({ text: error.message, error: true })
+      }
+    }
     void poll()
     const timer = setInterval(poll, 5000)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [inbox.id])
+  }, [combined, inbox, inboxes])
   useEffect(() => {
     if (!feedback) return
     const timer = setTimeout(() => setFeedback(null), 6000)
@@ -570,19 +602,33 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
   }, [feedback])
 
   const notify = (text) => setFeedback({ text, error: false })
-  async function mutate(path, options, success, onSuccess) {
+  async function mutateMany(requests, success, onSuccess) {
+    writes.current++
+    pollVersion.current++
     setBusy(true)
     try {
-      const result = await api(path, { ...options, inbox: inbox.id })
-      const next = await api("state", { inbox: inbox.id })
-      if (onSuccess) await animateView("detail", () => { setState(next); onSuccess(result) })
-      else setState(next)
+      const results = await Promise.allSettled(requests.map(({ path, inboxId, ...options }) => api(path, { ...options, inbox: inboxId })))
+      const snapshots = await Promise.allSettled(requests.map(({ inboxId }) => api("state", { inbox: inboxId })))
+      const saved = results.flatMap((result, index) => result.status === "fulfilled" ? [{ inboxId: requests[index].inboxId, result: result.value }] : [])
+      const updated = snapshots.flatMap((snapshot, index) => snapshot.status === "fulfilled" ? [[requests[index].inboxId, snapshot.value]] : [])
+      const apply = () => {
+        setStates((current) => new Map([...current, ...updated]))
+        if (saved.length) onSuccess?.(saved)
+      }
+      if (onSuccess && saved.length) await animateView("detail", apply)
+      else apply()
+      const failure = [...results, ...snapshots].find((result) => result.status === "rejected")
+      if (failure) throw failure.reason
       if (success) notify(success)
-      return result
+      return saved
     } catch (error) {
       setFeedback({ text: error.message, error: true })
       throw error
-    } finally { setBusy(false) }
+    } finally { setBusy(--writes.current > 0) }
+  }
+  async function mutateInbox(inboxId, path, options, success, onSuccess) {
+    const [saved] = await mutateMany([{ inboxId, path, ...options }], success, onSuccess && (([entry]) => onSuccess(entry.result)))
+    return saved.result
   }
   function go(next, approvalOnly = false) {
     if (page === next) return
@@ -597,15 +643,24 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
     })
   }
 
-  if (!state) return <main className="startup" role="status">{feedback?.text || "Loading Codigest…"}</main>
+  if (!states) return <main className="startup" role="status">{feedback?.text || "Loading coop…"}</main>
 
-  const items = state.items.map((item) => visibleItem(item, state.queue))
+  const items = viewInboxes.flatMap((owner) => {
+    const state = states.get(owner.id)
+    return state.items.map((item) => visibleItem(item, state.queue, owner))
+  })
+  const itemsByKey = new Map(items.map((item) => [item.key, item]))
+  const queueRows = viewInboxes.flatMap(({ id }) => states.get(id).queue.map((action) => ({
+    id: `${id}/action/${action.id}`, item: itemsByKey.get(itemKey(id, action.itemId)), action,
+  }))).filter((entry) => entry.item)
+  const demo = states.get(viewInboxes[0].id).demo
+  const inboxOptions = combined ? inboxes.map(({ id, name }) => [id, name]) : []
   const sorted = [...items].sort((a, b) => filterRank(a) - filterRank(b) || (a.due || "9999").localeCompare(b.due || "9999") || (b.messages.at(-1)?.date || "").localeCompare(a.messages.at(-1)?.date || ""))
   const filterValues = (item, key) => key === "theme" ? item.themeLabels : key === "source" ? item.sourceIds : [item.person]
   const match = (item) => Object.entries(filters).every(([key, value]) => value === "all" || filterValues(item, key).includes(value))
-  const queued = state.queue.filter(isActiveAction)
-  const queuedIds = new Set(queued.map((action) => action.itemId))
-  const inboxItems = sorted.filter((item) => !item.closedAt && (!queuedIds.has(item.id) || item.pending.length > 0))
+  const activeQueueRows = queueRows.filter(({ action }) => isActiveAction(action))
+  const queuedIds = new Set(activeQueueRows.map(({ item }) => item.key))
+  const inboxItems = sorted.filter((item) => !item.closedAt && (!queuedIds.has(item.key) || item.pending.length > 0))
   const approvalItems = inboxItems.filter((item) => item.pending.length > 0)
   const approvalCount = approvalItems.reduce((count, item) => count + item.pending.length, 0)
   const inboxSections = new Map(["Escalated", "Proposed actions", "Open items", ...processedDispositions].map((label) => [label, []]))
@@ -613,20 +668,18 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
     let section = item.disposition
     if (item.disposition === "Must act" && filterRank(item) === 0) section = "Escalated"
     else if (item.pending.length) section = "Proposed actions"
-    else if (item.disposition === "Must act" || hasItemActions(item, state.queue)) section = "Open items"
+    else if (item.disposition === "Must act" || hasItemActions(item, states.get(item.inbox.id).queue)) section = "Open items"
     inboxSections.get(section).push(item)
   }
   const closed = items.filter((item) => item.closedAt).sort((a, b) => b.closedAt.localeCompare(a.closedAt))
   const completed = closed.filter((item) => item.closedBy !== "dismissed")
   const dismissed = closed.filter((item) => item.closedBy === "dismissed")
-  const queueRows = (actions) => actions.map((action) => ({ id: action.id, item: items.find((item) => item.id === action.itemId), action })).filter((entry) => entry.item)
-  const activeQueueRows = queueRows(queued)
   const replyReviewRows = items.flatMap((item) => {
     const reviewReply = pendingContextReply(item)
-    return reviewReply ? [{ id: item.id, item, reviewReply }] : []
+    return reviewReply ? [{ id: item.key, item, reviewReply }] : []
   }).sort((a, b) => a.reviewReply.date.localeCompare(b.reviewReply.date))
-  const canRun = queued.filter((action) => action.status === "approved").length
-  const rows = (entries) => entries.filter(match).map((item) => ({ id: item.id, item }))
+  const approvedRows = activeQueueRows.filter(({ action }) => action.status === "approved")
+  const rows = (entries) => entries.filter(match).map((item) => ({ id: item.key, item }))
   const groups = page === "Inbox" ? Array.from(inboxSections, ([label, entries]) => ({ label, entries: rows(entries), processed: processedDispositions.includes(label) }))
   : page === "Completed" ? [
     { label: "Resolved at source", entries: rows(completed.filter((item) => item.closedBy === "source")) },
@@ -636,7 +689,7 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
     { label: "Approved actions", entries: activeQueueRows.filter(({ action }) => !action.schedule) },
     { label: "Scheduled follow-ups", entries: activeQueueRows.filter(({ action }) => action.schedule) },
     { label: "Replies awaiting review", entries: replyReviewRows },
-    { label: "History", entries: queueRows(state.queue.filter((action) => !isActiveAction(action)).reverse()), collapseId: "queue-history" },
+    { label: "History", entries: queueRows.filter(({ action }) => !isActiveAction(action)).reverse().sort((a, b) => b.action.date.localeCompare(a.action.date)), collapseId: "queue-history" },
   ]
   const visible = groups.flatMap(({ entries, collapseId }) => collapseId && !archiveExpanded ? [] : entries)
   const visibleIds = new Set(visible.map((entry) => entry.id))
@@ -653,12 +706,21 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
   const selectedRow = displayGroups.flatMap((group) => group.shown).find((row) => row.id === selection) || visible[0]
   const selected = selectedRow?.departure ? {
     ...selectedRow,
-    item: items.find((item) => item.id === selectedRow.item.id) || selectedRow.item,
-    action: selectedRow.action && state.queue.find((action) => action.id === selectedRow.action.id),
+    item: itemsByKey.get(selectedRow.item.key) || selectedRow.item,
+    action: selectedRow.action && states.get(selectedRow.item.inbox.id).queue.find((action) => action.id === selectedRow.action.id),
   } : selectedRow
+  const selectedState = selected && states.get(selected.item.inbox.id)
+  const mutateSelected = (...args) => mutateInbox(selected.item.inbox.id, ...args)
   const firstProcessedGroup = displayGroups.find((group) => group.processed)
   const stageCounts = { Inbox: inboxItems.length, Queue: activeQueueRows.length + replyReviewRows.length, Completed: completed.length }
-  const scannedAt = state.scans.lastSuccess || (state.scans.success === false ? "" : state.scans.finishedAt)
+  const scans = viewInboxes.map(({ id }) => states.get(id).scans)
+  const scannedAt = scans.map((scan) => scan.lastSuccess || (scan.success === false ? "" : scan.finishedAt)).filter(Boolean).sort().at(-1)
+  const anyRequested = scans.some((scan) => scan.requestedAt)
+  const anyFailed = scans.some((scan) => scan.success === false)
+  const scanSummary = combined ? viewInboxes.map(({ id, name }) => {
+    const { summary, requestedAt } = states.get(id).scans
+    return `${name} · ${requestedAt ? "Review requested" : summary || "Awaiting first review"}`
+  }).join("\n") : scans[0].summary
   const selectFilter = (key, value) => { setDepartures([]); setFilters((current) => ({ ...current, [key]: value })) }
   const clearApprovalFilter = () => animateView("list", () => { setDepartures([]); setNeedsApproval(false) })
   function recordDeparture(destination, ids = [selected?.id]) {
@@ -669,31 +731,39 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
     setMobileDetail(false)
   }
   function dismissGroup(group) {
-    const body = { disposition: group.label, ids: group.entries.map((row) => row.id) }
-    return mutate("items/dismiss", { method: "POST", body }, null, ({ ids }) => recordDeparture("Dismissed", ids))
+    const requests = viewInboxes.flatMap(({ id: inboxId }) => {
+      const ids = group.entries.filter(({ item }) => item.inbox.id === inboxId).map(({ item }) => item.id)
+      return ids.length ? [{ path: "items/dismiss", method: "POST", inboxId, body: { disposition: group.label, ids } }] : []
+    })
+    return mutateMany(requests, null, (saved) => recordDeparture("Dismissed", saved.flatMap(({ inboxId, result }) => result.ids.map((id) => itemKey(inboxId, id)))))
   }
   function updateSelected(body) {
-    const inboxDestination = selected.item.disposition === "Must act" || hasItemActions(selected.item, state.queue) ? "Inbox" : "Processed"
+    const inboxDestination = selected.item.disposition === "Must act" || hasItemActions(selected.item, selectedState.queue) ? "Inbox" : "Processed"
     const destination = body.dismiss ? "Dismissed" : body.done === true ? "Completed" : body.done === false ? inboxDestination : null
-    return mutate("items/" + encodeURIComponent(selected.item.id), { method: "PATCH", body }, null, destination ? () => recordDeparture(destination) : undefined)
+    return mutateSelected("items/" + encodeURIComponent(selected.item.id), { method: "PATCH", body }, null, destination ? () => recordDeparture(destination) : undefined)
   }
   function approveSelected(body) {
     const scheduled = body.kind === "follow-up"
-    return mutate("queue", { method: "POST", body }, scheduled ? "Follow-up scheduled." : "Approved and queued.",
+    return mutateSelected("queue", { method: "POST", body }, scheduled ? "Follow-up scheduled." : "Approved and queued.",
       selected.item.pending.length === 1 ? () => recordDeparture(scheduled ? "Scheduled" : "Queued") : undefined)
   }
   function replyToSelected(body) {
     const reopensItem = body.unresolved && selected.item.closedAt
     const leavesQueue = ["approved", "ready", "scheduled"].includes(selected.action?.status)
-    return mutate("items/" + encodeURIComponent(selected.item.id) + "/replies", { method: "POST", body }, "Reply saved. Agent review requested.",
+    return mutateSelected("items/" + encodeURIComponent(selected.item.id) + "/replies", { method: "POST", body }, "Reply saved. Agent review requested.",
       reopensItem || leavesQueue ? () => recordDeparture("Inbox") : undefined)
   }
   const filterOptions = (key, title) => [["all", title], ...[...new Set(items.flatMap((item) => filterValues(item, key)).filter(Boolean))].sort().map((value) => [value, key === "source" ? names[value] : value])]
-  const requestScan = () => void mutate("scan/request", { method: "POST" }, state.demo ? "Demo review complete." : "Review requested. Agents can pick it up now.").catch(() => {})
+  const reviewRequests = viewInboxes.filter(({ id }) => !states.get(id).scans.requestedAt).map(({ id: inboxId }) => ({ inboxId, path: "scan/request", method: "POST" }))
+  const requestScan = () => void mutateMany(reviewRequests, demo ? "Demo review complete." : "Review requested. Agents can pick it up now.").catch(() => {})
+  const runQueue = () => {
+    const requests = [...new Set(approvedRows.map(({ item }) => item.inbox.id))].map((inboxId) => ({ inboxId, path: "queue/run", method: "POST" }))
+    void mutateMany(requests, demo ? "Demo run recorded." : "Actions released to the local agent queue.").catch(() => {})
+  }
   const empty = {
     Inbox: needsApproval ? ["Nothing needs approval.", "No proposals match this view."]
-      : ["You’re caught up.", state.items.length ? "No open items match this view." : "Request a review for your agent, or add a manual item."],
-    Queue: ["Queue is empty.", "Approve a proposal or reply to Codigest to queue work."],
+      : ["You’re caught up.", items.length ? "No open items match this view." : "Request a review for your agent, or add a manual item."],
+    Queue: ["Queue is empty.", "Approve a proposal or reply to coop to queue work."],
     Completed: ["Nothing completed yet.", "Resolved items appear here with their evidence and activity."],
   }[page]
 
@@ -705,17 +775,19 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
             <div className="list-header">
               <div className="list-heading">
                 <div className="wordmark">
-                  <span className="brand-mark" title="Codigest"><Inbox size={14} strokeWidth={2.5} /></span>
+                  <span className="brand-mark" aria-hidden="true"><Inbox size={14} strokeWidth={2.5} /></span>
+                  <strong className="brand-name">coop</strong>
                   <InboxSwitcher inbox={inbox} inboxes={inboxes} onSelect={onSelectInbox} onCreate={onCreateInbox} disabled={busy} />
                 </div>
                 <div className="list-actions">
-                  {page === "Inbox" && <><Button variant="ghost" size="icon-sm" aria-label="Request review" title="Request review" onClick={requestScan} disabled={busy || Boolean(state.scans.requestedAt)}><RefreshCw /></Button>
-                    <AddDialog onAdd={async (data) => {
-                      const result = await mutate("items", { method: "POST", body: data }, "Item added.")
-                      setFilters({ source: "all", person: "all", theme: "all" }); setSelection(result.id); setMobileDetail(true)
+                  {page === "Inbox" && <><Button variant="ghost" size="icon-sm" aria-label="Request review" title="Request review" onClick={requestScan} disabled={busy || !reviewRequests.length}><RefreshCw /></Button>
+                    <AddDialog inbox={viewInboxes[0]} inboxOptions={inboxOptions} onAdd={async (inboxId, data) => {
+                      const result = await mutateInbox(inboxId, "items", { method: "POST", body: data }, "Item added.")
+                      setFilters({ source: "all", person: "all", theme: "all" }); setNeedsApproval(false); setSelection(itemKey(inboxId, result.id)); setMobileDetail(true)
                     }} /></>}
-                  {page === "Queue" && <Button size="sm" disabled={busy || !canRun} onClick={() => void mutate("queue/run", { method: "POST" }, state.demo ? "Demo run recorded." : "Actions released to the local agent queue.").catch(() => {})}><Play /> Run queue{canRun ? " · " + canRun : ""}</Button>}
-                  <SettingsDialog settings={state.settings} demo={state.demo} onSave={(data) => mutate("settings", { method: "PATCH", body: data }, "Settings saved.")} />
+                  {page === "Queue" && <Button size="sm" disabled={busy || !approvedRows.length} onClick={runQueue}><Play /> Run queue{approvedRows.length ? " · " + approvedRows.length : ""}</Button>}
+                  <SettingsDialog inbox={viewInboxes[0]} inboxOptions={inboxOptions} states={states} demo={demo}
+                    onSave={(inboxId, data) => mutateInbox(inboxId, "settings", { method: "PATCH", body: data }, "Settings saved.")} />
                 </div>
               </div>
               <TabsList className="workflow-tabs" aria-label="Workflow" style={{ "--active-stage": stages.findIndex(([stage]) => stage === page) }}>
@@ -750,7 +822,8 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
                     </div>}
                     <div id={group.collapseId} hidden={group.collapseId && !archiveExpanded}>
                       {group.collapseId === "queue-history" && group.entries.length === 0 && <p className="list-empty">No action history yet.</p>}
-                      {group.shown.map((entry) => <Row key={entry.id} item={entry.item} state={state} queueAction={entry.action} reviewReply={entry.reviewReply} departure={entry.departure}
+                      {group.shown.map((entry) => <Row key={entry.id} item={entry.item} queue={states.get(entry.item.inbox.id).queue}
+                        queueAction={entry.action} reviewReply={entry.reviewReply} departure={entry.departure} showInbox={combined} showColor={inboxes.length > 1}
                         selected={selected?.id === entry.id} onSelect={() => {
                           if (!compact && selected?.id === entry.id) return
                           animateView("detail", () => { setSelection(entry.id); setMobileDetail(true) })
@@ -761,11 +834,11 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
               </div>
             </TabsContent>
             <footer className="list-footer">
-              <div className="scan-status" title={state.scans.summary || undefined}>
-                <span className={"scan-dot" + (state.scans.success === false ? " scan-error" : "")} />
-                {state.scans.requestedAt ? "Review requested" : state.scans.success === false ? "Review needs attention" : scannedAt ? "Last review " + timeOnly.format(new Date(scannedAt)) : "Awaiting first review"}
+              <div className="scan-status" title={scanSummary || undefined}>
+                <span className={"scan-dot" + (anyFailed ? " scan-error" : "")} />
+                {anyRequested ? "Review requested" : anyFailed ? "Review needs attention" : scannedAt ? (combined ? "Latest review " : "Last review ") + timeOnly.format(new Date(scannedAt)) : "Awaiting first review"}
               </div>
-              {state.demo && <Badge variant="outline" className="demo-label">Demo data</Badge>}
+              {demo && <Badge variant="outline" className="demo-label">Demo data</Badge>}
             </footer>
           </section>
         </Tabs>
@@ -773,15 +846,15 @@ function App({ inbox, inboxes, onSelectInbox, onCreateInbox }) {
       <ResizableHandle withHandle className="pane-splitter" aria-label="Resize item list and details" />
       <ResizablePanel id="item-details" minSize={compact ? 0 : 340}>
         <main className="detail-panel" aria-label="Item details">
-          {selected ? <Detail key={selected.id + selected.item.closedAt} item={selected.item} state={state} action={selected.action}
+          {selected ? <Detail key={selected.id + selected.item.closedAt} item={selected.item} state={selectedState} action={selected.action} showInbox={combined}
             notify={notify} onBack={() => animateView("detail", () => setMobileDetail(false))}
             updateItem={updateSelected}
             approve={approveSelected}
-            completeManual={(body) => mutate("queue/manual", { method: "POST", body }, "Action marked done manually.")}
-            completeQueued={(id) => mutate("queue/" + id + "/manual", { method: "POST" }, "Action marked done manually.", selected.action?.id === id
+            completeManual={(body) => mutateSelected("queue/manual", { method: "POST", body }, "Action marked done manually.")}
+            completeQueued={(id) => mutateSelected("queue/" + id + "/manual", { method: "POST" }, "Action marked done manually.", selected.action?.id === id
               ? () => recordDeparture("Done manually") : undefined)}
             onReply={replyToSelected}
-            cancel={(id) => mutate("queue/" + id + "/cancel", { method: "POST" }, "Action cancelled.", selected.action?.id === id
+            cancel={(id) => mutateSelected("queue/" + id + "/cancel", { method: "POST" }, "Action cancelled.", selected.action?.id === id
               ? () => recordDeparture(selected.item.disposition === "Must act" ? "Inbox" : "Processed") : undefined)}
           /> : <div className="detail-empty"><Inbox size={22} /><p>{empty[0]}</p></div>}
         </main>
@@ -795,26 +868,27 @@ function InboxApp() {
   const [inboxes, setInboxes] = useState(null)
   const [error, setError] = useState("")
   const [selectedId, setSelectedId] = useState(() => {
-    try { return localStorage.getItem("codigest:inbox") } catch { return null }
+    try { return localStorage.getItem("coop:inbox") } catch { return null }
   })
+  const withColor = (entry, index) => ({ ...entry, color: inboxColors[index] ?? `hsl(${(index * 137.508) % 360} 68% 70%)` })
 
   useEffect(() => {
-    api("inboxes").then(({ inboxes }) => setInboxes(inboxes)).catch((error) => setError(error.message))
+    api("inboxes").then(({ inboxes }) => setInboxes(inboxes.map(withColor))).catch((error) => setError(error.message))
   }, [])
 
   function select(id) {
     setSelectedId(id)
-    try { localStorage.setItem("codigest:inbox", id) } catch {}
+    try { localStorage.setItem("coop:inbox", id) } catch {}
   }
 
   async function create(name) {
     const inbox = await api("inboxes", { method: "POST", body: { name } })
-    setInboxes((current) => [...current, inbox])
+    setInboxes((current) => [...current, withColor(inbox, current.length)])
     select(inbox.id)
   }
 
-  if (!inboxes) return <main className="startup" role={error ? "alert" : "status"}>{error || "Loading Codigest…"}</main>
-  const inbox = inboxes.find(({ id }) => id === selectedId) || inboxes[0]
+  if (!inboxes) return <main className="startup" role={error ? "alert" : "status"}>{error || "Loading coop…"}</main>
+  const inbox = selectedId === allInboxes.id && inboxes.length > 1 ? allInboxes : inboxes.find(({ id }) => id === selectedId) || inboxes[0]
   return <App key={inbox.id} inbox={inbox} inboxes={inboxes} onSelectInbox={select} onCreateInbox={create} />
 }
 

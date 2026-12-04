@@ -1,18 +1,18 @@
-# Codigest product brief
+# coop product brief
 
-Codigest is a single-user digest for messages, commitments, and tasks spread across apps. It brings the items that need attention to the top, shows what the agent found, and gives the user a place to review and run the next actions.
+coop is a single-user digest for messages, commitments, and tasks spread across apps. It brings the items that need attention to the top, shows what the agent found, and gives the user a place to review and run the next actions.
 
 ## First milestone
 
-Have an agent review approximately 60 days of received and sent mail across one Gmail account and one Outlook account using the agent's existing tools. The agent submits outstanding requests, commitments, and follow-ups to Codigest with the original source, evidence, and a proposed next step or draft. It checks later messages in the thread for evidence of resolution. Users can also add context or track a task manually.
+Have an agent review approximately 60 days of received and sent mail across one Gmail account and one Outlook account using the agent's existing tools. The agent submits outstanding requests, commitments, and follow-ups to coop with the original source, evidence, and a proposed next step or draft. It checks later messages in the thread for evidence of resolution. Users can also add context or track a task manually.
 
 Request reviews on a schedule throughout the day. Agents check for requests, submit new activity, and recheck open items, including ones older than the initial backfill window. Show the last successful review and any reported failures. The milestone succeeds when a user can identify what still needs their attention across both inboxes, trace each finding to its source, and tell which follow-ups have a draft or an action ready.
 
 ## Intake and triage
 
-Configure source accounts and scope in the agent's instructions. Use Codigest settings for lookback and review cadence. Slack scope can cover all accessible activity, mentions only, or selected channels. Broader coverage also includes Outlook, Gmail, Linear and Figma comments, tasks assigned to the user in Notion, calendar events, manual tasks, and follow-ups submitted by Codex or Claude sessions. Calendar items can prompt preparation, reminders, or follow-up. Users can capture a task as plain text and let an agent add recipients, themes, source evidence, or subtasks later.
+Configure source accounts and scope in the agent's instructions. Use coop settings for lookback and review cadence. Slack scope can cover all accessible activity, mentions only, or selected channels. Broader coverage also includes Outlook, Gmail, Linear and Figma comments, tasks assigned to the user in Notion, calendar events, manual tasks, and follow-ups submitted by Codex or Claude sessions. Calendar items can prompt preparation, reminders, or follow-up. Users can capture a task as plain text and let an agent add recipients, themes, source evidence, or subtasks later.
 
-For every item it reviews, Codigest records whether the user **Must act**, **Can contribute**, should see it as **FYI**, or can **Ignore** it. Processed groups let the user check that activity was considered, including items with no next action. The user can dismiss the items shown in a processed group together and restore individual items from the collapsed Dismissed section. Per-instance settings and user overrides guide future triage.
+For every item it reviews, coop records whether the user **Must act**, **Can contribute**, should see it as **FYI**, or can **Ignore** it. Processed groups let the user check that activity was considered, including items with no next action. The user can dismiss the items shown in a processed group together and restore individual items from the collapsed Dismissed section. Per-instance settings and user overrides guide future triage.
 
 An item can bring together multiple sources about the same request. Each source keeps its own snapshot and deep link, and each proposed action can be approved on its own. Source, person, and theme are available as filters. Themes are instance-specific and optional.
 
@@ -34,7 +34,7 @@ An item opens to its original inquiry and an investigation with the checks perfo
 
 ## Local installation and data
 
-Run a local web server for each installation. A personal installation can be reachable over Tailscale and linked from a project hub. A work installation runs on the work machine with localhost access. Use local Codex or Claude agents for source access, research, and execution. Codigest stores the evidence and work they submit. Source credentials and permissions stay with the agent's tools.
+Run a local web server for each installation. A personal installation can be reachable over Tailscale and linked from a project hub. A work installation runs on the work machine with localhost access. Use local Codex or Claude agents for source access, research, and execution. coop stores the evidence and work they submit. Source credentials and permissions stay with the agent's tools.
 
 Keep each instance's dataset, including source snapshots and item history, in a Git repository outside the public source checkout, with no remote. Scheduled jobs commit meaningful dataset changes locally. Keep credentials outside both repositories. The source checkout uses generic configuration examples and fictional fixtures.
 

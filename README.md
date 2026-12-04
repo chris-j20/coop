@@ -1,6 +1,6 @@
-# Codigest
+# coop
 
-Codigest is a local inbox for agent-reviewed messages, commitments, and tasks. It keeps the original excerpts, investigation, private triage, draft replies, and action history together. Codex, Claude, or another local agent reads sources with the tools it already has and submits its findings through the Codigest CLI.
+coop is a local inbox for agent-reviewed messages, commitments, and tasks. It keeps the original excerpts, investigation, private triage, draft replies, and action history together. Codex, Claude, or another local agent reads sources with the tools it already has and submits its findings through the coop CLI.
 
 ## Run locally
 
@@ -11,7 +11,7 @@ npm ci
 npm run demo
 ```
 
-Open [the demo](http://127.0.0.1:4318). It uses a fresh temporary Git dataset populated with fictional messages. Running the demo queue simulates outcomes.
+Open [the demo](http://127.0.0.1:4358). It uses a fresh temporary Git dataset populated with fictional messages. Running the demo queue simulates outcomes.
 
 For a real instance build and start the local server.
 
@@ -20,7 +20,7 @@ npm run build
 npm start
 ```
 
-Open [Codigest](http://127.0.0.1:4337). Use **Request review** to flag an initial pass for your agent. The default lookback is 60 days and the default review cadence is 30 minutes. Change both in Settings. The HTTP server needs to be running while agents submit work.
+Open [coop](http://127.0.0.1:4357). Use **Request review** to flag an initial pass for your agent. The default lookback is 60 days and the default review cadence is 30 minutes. Change both in Settings. The HTTP server needs to be running while agents submit work.
 
 Use the inbox switcher at the top left to create or switch inboxes. The default inbox is **Personal**, including data from earlier versions. Each inbox has its own items, queue, history, saved guidance and review settings in the private local dataset.
 
@@ -30,26 +30,26 @@ Keep the list of accounts, source scope, and reading rules in the agent's own lo
 
 Have a scheduled agent session run `node server/cli.js work` from this checkout. It returns the selected inbox, review request, lookback, outstanding items, replies awaiting review, saved guidance, manual notes awaiting enrichment, and count of actions released for execution. The agent can also initiate a review of its own. Use a single review worker per inbox. The UI requests reviews on each inbox's configured schedule, and your separate agent runner determines when they are picked up.
 
-Run `node server/cli.js inboxes` to find the inbox IDs. Set `CODIGEST_INBOX` for every command in each worker so its reads and writes target the same inbox. The CLI defaults to `personal`, independent of the inbox open in the browser.
+Run `node server/cli.js inboxes` to find the inbox IDs. Set `COOP_INBOX` for every command in each worker so its reads and writes target the same inbox. The CLI defaults to `personal`, independent of the inbox open in the browser.
 
 ```sh
-export CODIGEST_INBOX=example-studio
+export COOP_INBOX=example-studio
 node server/cli.js work
 ```
 
 ### Run released checks with a local Codex worker
 
-With a trusted Codex CLI installed and authenticated, run the worker alongside Codigest. Set its executable and inbox explicitly.
+With a trusted Codex CLI installed and authenticated, run the worker alongside coop. Set its executable and inbox explicitly.
 
 ```sh
-export CODIGEST_CODEX_BIN=/absolute/path/to/codex
-export CODIGEST_INBOX=personal
+export COOP_CODEX_BIN=/absolute/path/to/codex
+export COOP_INBOX=personal
 npm run worker
 ```
 
 The worker checks for released tasks and due scheduled follow-ups every two seconds while idle. It runs each claim in a read-only Codex session and writes the outcome back to the Queue. To drain the eligible work and exit, use `npm run worker -- --once`. Replies and other external changes still go through your separately authorized agent workflow.
 
-### Review replies to Codigest
+### Review replies to coop
 
 Posting a reply adds it to **Queue → Replies awaiting review** immediately. The agent picks it up on its next poll. **Run queue** releases approved actions.
 
@@ -67,7 +67,7 @@ Each note added through **New item** is saved immediately. On every poll, check 
 2. Pipe a JSON object of up to 200 cases at a time into `node server/cli.js ingest`. Reuse a stable case ID for the same inquiry across repeated scans. Use source-qualified message IDs so messages from different apps can share a case.
 3. After a scan use `node server/cli.js finish-scan`. Pass JSON such as `{"summary":"Reviewed recent mail and rechecked 8 outstanding items.","success":true}`. Set `success` to false and report the gap if a source could not be checked. The CLI prints JSON to standard output.
 4. `node server/cli.js claim` claims one released action or due scheduled check and returns its exact approved text and source context, or `null`. Recheck the original source immediately before acting. If it is already handled, record that evidence and skip the action. If the recipient or circumstances changed, report `needs-review` for a fresh decision.
-5. Send an approved reply verbatim to its approved recipient or complete the claimed task. Report the outcome with `node server/cli.js result <action-id>` and JSON containing `status` (`done`, `skipped`, or `needs-review`) and `result`. For a task that fully resolves the case, include `closesItem: true`. Codigest closes it once the other recommendations and approved actions are settled. Report interrupted or uncertain external sends for review and verify their outcome before any retry.
+5. Send an approved reply verbatim to its approved recipient or complete the claimed task. Report the outcome with `node server/cli.js result <action-id>` and JSON containing `status` (`done`, `skipped`, or `needs-review`) and `result`. For a task that fully resolves the case, include `closesItem: true`. coop closes it once the other recommendations and approved actions are settled. Report interrupted or uncertain external sends for review and verify their outcome before any retry.
 
 When a result identifies practical follow-up work, include `nextSteps` in the result JSON. It accepts the same objects as `recommendations`, with new IDs for that item. They appear after the outcome in the conversation and require approval. For a reply returned for review, the retry draft starts with the last approved wording.
 
@@ -134,8 +134,8 @@ For resolved items, include `resolution` with the original qualifying `messageId
 
 ## Data and access
 
-The normal dataset defaults to `~/.local/share/codigest/data`. Set `CODIGEST_DATA_DIR` to use a different directory. It must live outside the source checkout in a Git repository with no remotes. The app commits changes there locally. Keep one server per dataset. After an unclean shutdown, check the PID in `.codigest.lock` before removing a stale lock.
+The normal dataset defaults to `~/.local/share/coop/data`. Set `COOP_DATA_DIR` to use a different directory. It must live outside the source checkout in a Git repository with no remotes. The app commits changes there locally. Keep one server per dataset. After an unclean shutdown, check the PID in `.codigest.lock` before removing a stale lock.
 
-The web server binds to loopback. `CODIGEST_PORT` changes the port. Set `CODIGEST_URL` for a CLI using a non-default port. For private access through Tailscale Serve, set `CODIGEST_ALLOWED_HOSTS` to the HTTPS hostname and port, and set `CODIGEST_TAILSCALE_USER` to the authorized Tailscale login. Serve forwards this identity to Codigest on loopback. `CODIGEST_ACCESS_TOKEN` enables optional Basic Auth with username `codigest`. Source credentials remain in the agents' own integrations.
+The web server binds to loopback. `COOP_PORT` changes the port. Set `COOP_URL` for a CLI using a non-default port. For private access through Tailscale Serve, set `COOP_ALLOWED_HOSTS` to the HTTPS hostname and port, and set `COOP_TAILSCALE_USER` to the authorized Tailscale login. Serve forwards this identity to coop on loopback. `COOP_ACCESS_TOKEN` enables optional Basic Auth with username `coop`. Source credentials remain in the agents' own integrations.
 
 Use `npm test` for the digest and storage checks.

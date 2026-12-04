@@ -44,6 +44,7 @@ export function writeJson(file, value) {
 export function openStore(directory, seed = {}) {
   const folder = externalDirectory(directory)
   const file = join(folder, "digest.json")
+  // Share the lock with Codigest so both apps cannot open the same dataset.
   const lock = join(folder, ".codigest.lock")
   const git = (...args) => execFileSync("git", ["-C", folder, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 
@@ -67,7 +68,7 @@ export function openStore(directory, seed = {}) {
       value = next
       git("add", "--", "digest.json")
       if (git("diff", "--cached", "--name-only", "--", "digest.json")) {
-        git("-c", "user.name=Codigest", "-c", "user.email=codigest@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + join(folder, ".git", "codigest-no-hooks"), "commit", "-qm", message, "--", "digest.json")
+        git("-c", "user.name=coop", "-c", "user.email=coop@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + join(folder, ".git", "coop-no-hooks"), "commit", "-qm", message, "--", "digest.json")
       }
       return next
     }
