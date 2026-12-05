@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync, renameSync, realpathSync, unlinkSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { backfillUnread, trackUnread } from "./unread.js"
 
 const checkout = fileURLToPath(new URL("..", import.meta.url))
 
@@ -64,15 +65,16 @@ export function openStore(directory, seed = {}) {
     let value = readJson(file, { ...emptyDigest(), ...seed })
     const save = (next, message) => {
       if (git("remote")) throw new Error("Remove the dataset Git remote before saving.")
-      writeJson(file, next)
-      value = next
+      const tracked = trackUnread(value, next)
+      writeJson(file, tracked)
+      value = tracked
       git("add", "--", "digest.json")
       if (git("diff", "--cached", "--name-only", "--", "digest.json")) {
         git("-c", "user.name=coop", "-c", "user.email=coop@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + join(folder, ".git", "coop-no-hooks"), "commit", "-qm", message, "--", "digest.json")
       }
-      return next
+      return tracked
     }
-    save(value, "Initialize digest")
+    save(backfillUnread(value), "Initialize digest")
     return { folder, get: () => value, save, close }
   } catch (error) {
     close()

@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { openStore } from "./store.js"
+import { clearUnread, markItemUnread } from "./unread.js"
 import { parseAttachments, saveAttachments, serveAttachment } from "./attachments.js"
 import { createTailnetRelease } from "./tailnet-release.js"
 import { openInboxes, saveFolder } from "./inboxes.js"
@@ -463,6 +464,23 @@ api.post("/items/:id/move", (req, res) => {
   requireValue(coordinatorRuns.get(req.inbox.info.id)?.itemId !== req.params.id, "This item has work in progress.")
   const { inboxId, folderId } = req.body ?? {}
   res.json(inboxes.move(req.inbox, req.params.id, inboxId, folderId))
+})
+
+api.post("/items/:id/read", (req, res) => {
+  const state = req.inbox.get()
+  const { id } = req.params
+  const version = req.body?.version
+  requireValue(typeof version === "string" && version, "Provide the item version you read.")
+  if (state.unreadItems?.[id] !== version) return res.json({ read: false })
+  req.inbox.save(clearUnread(state, id), "Mark item read")
+  res.json({ read: true })
+})
+
+api.post("/items/:id/unread", (req, res) => {
+  const state = req.inbox.get()
+  const { id } = getItem(state, req.params.id)
+  req.inbox.save(markItemUnread(state, id), "Mark item unread")
+  res.json({ id })
 })
 
 api.patch("/items/:id", (req, res) => {

@@ -3,6 +3,7 @@ import { nextFollowUp } from "./follow-ups.js"
 const activeStatuses = new Set(["approved", "ready", "scheduled", "claimed"])
 const finishedStatuses = new Set(["done", "expired", "skipped", "needs-review"])
 
+export const manualUnreadPrefix = "manual:"
 export const isActiveAction = (action) => activeStatuses.has(action.status)
 export const awaitsDeployment = (action) => ["awaiting-deploy", "awaiting-backend-deploy"].includes(action?.delegation?.release?.status)
 export const needsDeployment = (action) => action?.kind === "task" && awaitsDeployment(action) &&

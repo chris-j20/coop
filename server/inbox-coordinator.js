@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { addManual, addManualTask, cancelAction, correctItem, folderIdFor, moveItem, now, patchItem, recordReview, requireValue, reviewSources, text } from "./digest.js"
+import { markItemUnread } from "./unread.js"
 import { itemThemes, requiresHuman } from "../shared/item-actions.js"
 import { folderPaths } from "../shared/folders.js"
 
-const operation = ["reply", "add_task", "request_review", "dismiss_item", "complete_item", "correct_item", "clear_escalation", "delegate_task", "move_item", "move_items_by_theme", "move_item_to_inbox"]
+const operation = ["reply", "add_task", "request_review", "dismiss_item", "complete_item", "mark_item_unread", "correct_item", "clear_escalation", "delegate_task", "move_item", "move_items_by_theme", "move_item_to_inbox"]
 export const inboxSchema = {
   type: "object", additionalProperties: false, required: ["operation", "target", "title", "text", "brief", "reply", "folderId", "inboxId"],
   properties: { operation: { type: "string", enum: operation }, target: { type: "string" }, title: { type: "string" },
@@ -22,6 +23,7 @@ For moves, put the exact folder ID in folderId, or use an empty folderId only if
 Use move_item_to_inbox for a requested move of one item to a different listed inbox. Use the exact item ID in target and the destination inbox ID in text. Leave folderId empty for that inbox root unless the user specifies a destination folder.
 For add_task in another inbox, put its exact ID in inboxId. Put the exact nested folder ID in folderId if specified, or use :root if the user explicitly requests the root. A blank folder defaults to the current folder in this inbox and the root in another inbox. Ask only if the requested destination is ambiguous or unavailable. Adding a task does not run it.
 Use clear_escalation with the exact item ID in target when the user asks to clear that item's escalation.
+Use mark_item_unread with the exact item ID in target when the user asks to mark that item as unread. This changes only its unread indicator. Ask which item if more than one matches.
 Current inbox: ${JSON.stringify(currentInbox)}. Folders: ${JSON.stringify(folderPaths(state.folders))}. Current folder: ${JSON.stringify(folderId)}.
 Other inboxes and their folders: ${JSON.stringify(inboxes)}.
 Items: ${JSON.stringify(state.items.map((item) => ({ id: item.id, title: item.title, summary: item.summary?.slice(0, 120), closed: Boolean(item.closedAt), folderId: item.folderId, themes: itemThemes(item) })))}
@@ -55,10 +57,10 @@ export function applyInboxResult(state, messageId, response, before, { composed 
   requireValue(response && operation.includes(response.operation), "Coop returned an invalid action.")
   let answer = text(response.reply, 4000, "Coop reply", true) || {
     add_task: "Added the task.", request_review: "Review requested.", dismiss_item: "Dismissed the item.",
-    complete_item: "Marked the item done.", correct_item: "Corrected the item.", clear_escalation: "Cleared the escalation.", delegate_task: "Assigned the task to coop.",
+    complete_item: "Marked the item done.", mark_item_unread: "Marked the item unread.", correct_item: "Corrected the item.", clear_escalation: "Cleared the escalation.", delegate_task: "Assigned the task to coop.",
     move_item: "Moved the item.", reply: "Could you say a bit more about what you’d like coop to do?",
   }[response.operation]
-  const needsItem = ["dismiss_item", "complete_item", "correct_item", "clear_escalation", "move_item"].includes(response.operation) || (response.operation === "delegate_task" && response.target)
+  const needsItem = ["dismiss_item", "complete_item", "mark_item_unread", "correct_item", "clear_escalation", "move_item"].includes(response.operation) || (response.operation === "delegate_task" && response.target)
   let item = needsItem ? state.items.find(({ id }) => id === response.target) : null
   if (needsItem) requireValue(item && before.items.includes(item), "That item changed or could not be found. Please try again.")
   let next = state
@@ -92,6 +94,8 @@ export function applyInboxResult(state, messageId, response, before, { composed 
     const result = moveItemsByTheme(state, theme, folderId)
     next = result.state
     answer = result.answer
+  } else if (response.operation === "mark_item_unread") {
+    next = markItemUnread(state, item.id)
   } else if (needsItem) {
     const done = response.operation === "complete_item"
     const dismiss = response.operation === "dismiss_item"

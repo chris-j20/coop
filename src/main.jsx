@@ -3,7 +3,7 @@ import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import Markdown from "react-markdown"
 import { useDefaultLayout } from "react-resizable-panels"
-import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronRight, Circle, CircleX, Cog, Copy, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, ListFilter, ListTodo, LoaderCircle, PersonStanding, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
+import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, ListFilter, ListTodo, LoaderCircle, PersonStanding, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -16,7 +16,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { AgentSettings } from "@/components/agent-settings"
-import { awaitsDeployment, delegationReviewReason, hasItemActions, isActiveAction, isUpcomingTask, itemDeadline, itemThemes, legacyHandoffFailure, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
+import { awaitsDeployment, delegationReviewReason, hasItemActions, isActiveAction, isUpcomingTask, itemDeadline, itemThemes, legacyHandoffFailure, manualUnreadPrefix, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { capturedBrief, conversationEntries, groupReplyEffects, groupTaskChanges, groupTimelineTimes, reviewHistory, taskActivityParts } from "../shared/conversation.js"
 import { folderPaths, folderSubtreeIds, folderTree } from "../shared/folders.js"
 import { attachmentImages, attachmentLimits, maxAttachmentBytes, maxAttachments, maxMessageAttachmentBytes } from "../shared/attachments.js"
@@ -175,6 +175,7 @@ function visibleItem(item, state, inbox) {
   values.upcomingTasks = values.pending.filter((entry) => isUpcomingTask(entry, at))
   values.actionable = values.pending.filter((entry) => !isUpcomingTask(entry, at))
   values.coordinatorReady = state.coordinatorReady
+  values.unread = typeof state.unreadItems?.[item.id] === "string"
   values.working = state.coordinatorWorkingOn === item.id || state.queue.some((entry) => entry.itemId === item.id && entry.status === "claimed")
   const appointment = item.closedBy !== "dismissed" && Date.parse(values.appointmentAt) > at ? values.appointmentAt : null
   const nextTask = values.upcomingTasks.map((entry) => entry.availableAt).sort()[0]
@@ -298,7 +299,11 @@ function Row({ item, queue, selected, current, onSelect, queueAction, reviewRepl
     : showInbox && !item.folderId ? <span className="folder-name"><InboxPickerMark inbox={item.inbox} /><span>{item.inbox.name}</span></span> : null
   const color = item.folder?.color ?? (showColor ? item.inbox.color : undefined)
   const text = <span className="row-text">
-    <span className="row-title">{title}</span>
+    <span className="row-title">
+      {item.unread && <span className="row-unread-dot" aria-hidden="true" />}
+      <span className="row-title-copy">{title}</span>
+      {item.unread && <span className="sr-only">Unread</span>}
+    </span>
     {(location || context.length > 0) && <span className="row-context">
       {location}{context.length > 0 && <span className="row-context-copy">{location && "· "}{context.join(" · ")}</span>}
     </span>}
@@ -556,6 +561,10 @@ function ChatDialog({ title, description, entries, thinking, onViewItem, run, ch
   </Dialog>
 }
 
+function UnreadDivider({ as: Tag = "div" }) {
+  return <Tag className="unread-divider"><span>Unread activity</span></Tag>
+}
+
 function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combined }) {
   const [limit, setLimit] = useState(80)
   const [clock, setClock] = useState(Date.now)
@@ -583,14 +592,15 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
     }
     const activity = state.items.flatMap((item) => {
       const { chats, timeline } = groupRunEntries(conversationEntries(item, actionsByItem.get(item.id) ?? [], []))
+      const unviewed = new Set(state.unreadActivity?.[item.id])
       const itemChat = timeline.filter((entry) => ["reply", "agent-reply"].includes(entry.type)).map(({ id, type, at, value }) => ({
         id, at, author: type === "reply" ? "You" : "coop", text: type === "reply" ? value.body : value.agentReply,
         attachments: type === "reply" ? value.attachments : undefined,
       }))
       const replyActivity = itemChat.length ? [{ id: `${item.id}:chat`, itemId: item.id, title: item.title,
-        icon: UserRound, at: itemChat.at(-1).at, detail: itemChat.at(-1).text, chat: itemChat }] : []
+        icon: UserRound, at: itemChat.at(-1).at, detail: itemChat.at(-1).text, chat: itemChat, unread: itemChat.some(({ id }) => unviewed.has(id)) }] : []
       return [...replyActivity, ...timeline.flatMap(({ id, type, at, value }) => {
-      const entry = { id: `${item.id}:${id}`, itemId: item.id, at, detail: item.title, icon: Activity }
+      const entry = { id: `${item.id}:${id}`, itemId: item.id, at, detail: item.title, icon: Activity, unread: unviewed.has(id) }
       if (type === "activity") {
         const taskActivity = taskActivityParts(value)
         return [{ ...entry, title: taskActivity?.title ?? value, taskActivity }]
@@ -620,6 +630,7 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
     return [...reviews, ...syncs, ...requests, ...activity].filter((entry) => entry.at && entry.title).map((entry) => ({ ...entry, inbox }))
   }).sort((a, b) => b.at.localeCompare(a.at)))
   if (!entries.length && !syncSources.length) return <p className="list-empty">No activity yet.</p>
+  const firstUnread = entries.findIndex(({ unread }) => unread)
   return <>
     {syncSources.length > 0 && <ul className="source-sync-status" aria-label="Source sync status">
       {syncSources.map(({ id, inbox, lastSyncedAt, running, waiting, error }) => {
@@ -635,7 +646,7 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
       })}
     </ul>}
     <ol aria-label="Recent activity" className="activity-feed">
-      {entries.slice(0, limit).map(({ id, at, title, detail, taskActivity, run, icon: Icon, inbox, itemId, location, chat }) => {
+      {entries.slice(0, limit).map(({ id, at, title, detail, taskActivity, run, icon: Icon, inbox, itemId, location, chat }, index) => {
         const key = itemId && itemKey(inbox.id, itemId)
         const viewItem = location ? () => onOpenItem(location) : key ? () => onSelect(inbox.id, itemId) : undefined
         const attachmentMessage = chat?.findLast(({ author }) => author === "You")
@@ -650,10 +661,12 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
             {combined && <span>{inbox.name}</span>}
           </> : (detail || combined) && <span className={run ? "run-outcome" : undefined}>{[detail, combined && inbox.name].filter(Boolean).join(" · ")}</span>}</span>
           {time}</>
-        return <li key={`${inbox.id}:${id}`}>{chat ? <ChatDialog title={title} description={inbox.name} entries={chat} onViewItem={viewItem} run={run}>
+        return <React.Fragment key={`${inbox.id}:${id}`}>{index === firstUnread && <UnreadDivider as="li" />}
+          <li>{chat ? <ChatDialog title={title} description={inbox.name} entries={chat} onViewItem={viewItem} run={run}>
           <button type="button" className="activity-entry">{content}</button>
         </ChatDialog> : itemId ? <ItemLink inboxId={inbox.id} itemId={itemId} aria-current={selection === key ? "page" : undefined}
           className="activity-entry" onOpen={viewItem}>{content}</ItemLink> : <div className="activity-entry">{content}</div>}</li>
+        </React.Fragment>
       })}
     </ol>
     {entries.length > limit && <Button variant="ghost" size="sm" onClick={() => setLimit((count) => count + 80)}>Show older activity</Button>}
@@ -806,7 +819,7 @@ function MoveItemDialog({ item, inboxes, onMove, onClose, onCloseAutoFocus }) {
   </Dialog>
 }
 
-function ItemActionsMenu({ item, folders, inboxes, onChange, onMove }) {
+function ItemActionsMenu({ item, folders, inboxes, onChange, onMove, onMarkUnread }) {
   const [dialog, setDialog] = useState(null)
   const trigger = useRef(null)
   const close = () => setDialog(null)
@@ -821,6 +834,7 @@ function ItemActionsMenu({ item, folders, inboxes, onChange, onMove }) {
         <Button ref={trigger} type="button" variant="ghost" size="icon" className="detail-actions-trigger" aria-label="Item actions" title="Item actions"><Ellipsis /></Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" collisionPadding={8} onCloseAutoFocus={(event) => { if (dialog) event.preventDefault() }}>
+        <DropdownMenuItem onSelect={() => void onMarkUnread().catch(() => {})}><CircleDot aria-hidden="true" /> Mark as unread</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => setDialog("triage")}><ListFilter aria-hidden="true" /> Triage</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => setDialog("move")}><FolderInput aria-hidden="true" /> Move</DropdownMenuItem>
       </DropdownMenuContent>
@@ -1534,7 +1548,7 @@ function updateDetailBar(scroll, top) {
   scroll.toggleAttribute("data-compact-header-visible", visible > 0)
 }
 
-function ConversationTimeline({ item, events, header, pageScroll, onReply, outbox, sending, workingMessageId, guidance, approve, cancel, completeManual, completeQueued, updateItem, notify, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
+function ConversationTimeline({ item, events, unreadEntries, header, pageScroll, onReply, outbox, sending, workingMessageId, guidance, approve, cancel, completeManual, completeQueued, updateItem, notify, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
   const { paneRef, composerRef } = useComposerSpace()
   const layoutRef = useRef(null)
   const scrollRef = useRef(null)
@@ -1692,7 +1706,11 @@ function ConversationTimeline({ item, events, header, pageScroll, onReply, outbo
     const id = `reply:${message.id}`
     if (!history.some((entry) => entry.id === id)) history.push({ type: "reply", id, at: message.date, value: message })
   }
-  const visibleHistory = groupTaskChanges(history.map(describeTaskChange))
+  const unviewed = new Set(unreadEntries)
+  const visibleHistory = groupTaskChanges(history.map((entry) => ({
+    ...describeTaskChange(entry), unread: unviewed.has(entry.id) || Boolean(entry.effects?.some(({ id }) => unviewed.has(id))),
+  })))
+  const firstUnread = visibleHistory.findIndex(({ unread }) => unread)
   const split = wide && Boolean(tasks.length || upcoming.length || onRunApproved)
   const taskSections = <>
     {tasks.length > 0 && <section className="detail-tasks" aria-label="Tasks"><h3>Tasks</h3>{tasks.map(renderEvent)}</section>}
@@ -1715,7 +1733,10 @@ function ConversationTimeline({ item, events, header, pageScroll, onReply, outbo
           }}>
             {header}
             <div className="detail-section context-thread">
-              {groupTimelineTimes(visibleHistory).map(renderEvent)}
+              {groupTimelineTimes(visibleHistory).map((entry, index) => <React.Fragment key={entry.id}>
+                {index === firstUnread && <UnreadDivider />}
+                {renderEvent(entry)}
+              </React.Fragment>)}
               {activeMessageId && <div className="context-progress" role="status"><LoaderCircle size={14} aria-hidden="true" />{workingMessageId || pending?.coordinator ? "Thinking…" : "Sending…"}</div>}
               <div ref={endOfHistory} className="thread-end" />
               {!split && taskSections}
@@ -1734,7 +1755,7 @@ function ConversationTimeline({ item, events, header, pageScroll, onReply, outbo
   </div>
 }
 
-function Detail({ item, state, action, inboxes, pageScroll, onBack, updateItem, onMove, approve, cancel, completeManual, completeQueued, notify, onReply, outbox, sending, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
+function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBack, updateItem, onMove, onMarkUnread, approve, cancel, completeManual, completeQueued, notify, onReply, outbox, sending, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
   const actions = state.queue.filter((entry) => entry.itemId === item.id)
   const recommendations = action || item.closedAt ? [] : item.pending
   const events = conversationEntries(item, actions, recommendations)
@@ -1760,7 +1781,7 @@ function Detail({ item, state, action, inboxes, pageScroll, onBack, updateItem, 
           {person && <><span>·</span><span className="detail-bar-person">{person}</span></>}
         </span>
       </button>
-      <ItemActionsMenu item={item} folders={state.folders ?? []} inboxes={inboxes} onChange={updateItem} onMove={onMove} />
+      <ItemActionsMenu item={item} folders={state.folders ?? []} inboxes={inboxes} onChange={updateItem} onMove={onMove} onMarkUnread={onMarkUnread} />
     </div>
     <header className="detail-header">
       <div className="detail-heading">
@@ -1799,7 +1820,7 @@ function Detail({ item, state, action, inboxes, pageScroll, onBack, updateItem, 
     </header>
   </>
   return <article className="detail">
-    <ConversationTimeline item={item} events={events} header={header} pageScroll={pageScroll} onReply={onReply} outbox={outbox} sending={sending}
+    <ConversationTimeline item={item} events={events} unreadEntries={unreadEntries} header={header} pageScroll={pageScroll} onReply={onReply} outbox={outbox} sending={sending}
       workingMessageId={state.coordinatorWorkingOn === item.id ? state.coordinatorMessageId : null} guidance={state.guidance}
       approve={approve} cancel={cancel} completeManual={completeManual} completeQueued={completeQueued} updateItem={updateItem} notify={notify}
       onDismissDraft={onDismissDraft} onDismissTask={onDismissTask} onDismissReplyReview={onDismissReplyReview} onReviewRun={onReviewRun} onDeployment={onDeployment} onOpenItem={onOpenItem}
@@ -1816,6 +1837,8 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   const viewInboxes = combined ? inboxes.filter(({ id }) => !states || states.has(id)) : [inbox]
   const pollVersion = useRef(0)
   const writes = useRef(0)
+  const readVisit = useRef(null)
+  const [unreadVisit, setUnreadVisit] = useState(null)
   const itemState = states?.get(openedItem?.inboxId)
   const routedItem = itemState?.items.find(({ id }) => id === openedItem.id)
   const selectedPage = context?.page ?? (routedItem?.closedAt ? "Completed" : "Inbox")
@@ -1845,6 +1868,43 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   useEffect(() => {
     if (moved) onOpenItem(moved, { replace: true })
   }, [moved, onOpenItem])
+
+  useEffect(() => {
+    if (!openedItem || !itemState) {
+      readVisit.current = null
+      return
+    }
+    const { id, inboxId } = openedItem
+    const version = itemState.unreadItems?.[id]
+    if (readVisit.current?.item !== openedItem) {
+      readVisit.current = { item: openedItem, version }
+      setUnreadVisit({ item: openedItem, entries: itemState.unreadActivity?.[id] })
+    }
+    // An explicit unread mark takes effect for the next visit.
+    if (typeof version !== "string" || (version.startsWith(manualUnreadPrefix) && readVisit.current.version !== version)) return
+    let reading = false
+    async function markRead() {
+      if (reading || document.visibilityState !== "visible") return
+      reading = true
+      try {
+        const { read } = await api(`items/${encodeURIComponent(id)}/read`, { method: "POST", inbox: inboxId, body: { version } })
+        if (!read) return
+        pollVersion.current++
+        setStates((current) => {
+          const state = current?.get(inboxId)
+          if (state?.unreadItems?.[id] !== version) return current
+          const unreadItems = { ...state.unreadItems }
+          const unreadActivity = { ...state.unreadActivity }
+          delete unreadItems[id]
+          delete unreadActivity[id]
+          return new Map(current).set(inboxId, { ...state, unreadItems, unreadActivity })
+        })
+      } catch {} finally { reading = false }
+    }
+    void markRead()
+    document.addEventListener("visibilitychange", markRead)
+    return () => document.removeEventListener("visibilitychange", markRead)
+  }, [openedItem, itemState])
 
   useEffect(() => {
     let cancelled = false
@@ -1993,6 +2053,9 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
     action: selectedRow.action && states.get(selectedRow.item.inbox.id).queue.find((action) => action.id === selectedRow.action.id),
   } : selectedRow
   const selectedState = selected && states.get(selected.item.inbox.id)
+  const selectedVersion = selected && selectedState.unreadItems?.[selected.item.id]
+  const unreadEntries = !selected || selectedVersion?.startsWith(manualUnreadPrefix) ? undefined
+    : openedItem && unreadVisit?.item === openedItem ? unreadVisit.entries : selectedState.unreadActivity?.[selected.item.id]
   const mutateSelected = (...args) => mutateInbox(selected.item.inbox.id, ...args)
   const firstProcessedGroup = displayGroups.find((group) => group.processed)
   const stageCounts = { Inbox: inboxItems.filter(inFolder).length, Queue: activeQueueRows.length + replyReviewRows.length, Completed: completed.filter(inFolder).length }
@@ -2205,9 +2268,10 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
       <ResizableHandle withHandle className="pane-splitter" aria-label="Resize item list and details" />
       <ResizablePanel id="item-details" minSize={compact ? 0 : 340}>
         <main className="detail-panel" aria-label="Item details">
-          {selected ? <Detail key={selected.item.key} item={selected.item} state={selectedState} action={selected.action} pageScroll={pageScroll}
+          {selected ? <Detail key={selected.item.key} item={selected.item} state={selectedState} action={selected.action} unreadEntries={unreadEntries} pageScroll={pageScroll}
             inboxes={inboxesWithFolders} notify={notify} onOpenItem={onOpenItem} onBack={() => animateView("detail", () => closeItem({ back: true }))}
             updateItem={updateSelected} onMove={moveSelected}
+            onMarkUnread={() => mutateSelected("items/" + encodeURIComponent(selected.item.id) + "/unread", { method: "POST" }, "Marked unread.")}
             approve={approveSelected}
             completeManual={(body) => mutateSelected("queue/manual", { method: "POST", body }, "Action marked done.")}
             completeQueued={(id) => mutateSelected("queue/" + id + "/manual", { method: "POST" }, "Action marked done.", selected.action?.id === id
