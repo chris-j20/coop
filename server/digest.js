@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto"
-import { hasItemActions, isCurrentAction, itemRecommendations, pendingContextReply } from "../shared/item-actions.js"
-import { proposalVersions } from "../shared/conversation.js"
+import { actionRecommendationId, hasItemActions, isCurrentAction, isUpcomingTask, itemDeadline, itemRecommendations, needsDelegationReview, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
+import { proposalVersions, reviewHistory } from "../shared/conversation.js"
 import { followUpStillOpen, nextFollowUp } from "../shared/follow-ups.js"
 
 export const now = () => new Date().toISOString()
 export const dispositions = ["Must act", "Can contribute", "FYI", "Ignored"]
 export const priorities = ["urgent", "today", "normal", "low"]
 export const sources = ["gmail", "outlook", "slack", "linear", "figma", "notion", "calendar", "agent", "manual"]
+export const reviewSources = sources.filter((source) => source !== "agent" && source !== "manual")
 
 export function requireValue(condition, message) {
   if (!condition) throw Object.assign(new Error(message), { status: 400 })
@@ -58,19 +59,62 @@ export function event(item, message) {
   item.activity = [{ id: randomUUID(), date: now(), text: message }, ...(item.activity || [])]
 }
 
+export function recordReview(scans, type, summary) {
+  const at = now()
+  const history = [...reviewHistory(scans), { type, at, summary }]
+  if (type === "scheduled" || type === "requested") return scans.requestedAt ? scans : { ...scans, requestedAt: at, history }
+  const success = type === "finished"
+  return { ...scans, requestedAt: null, requestedSource: null, finishedAt: at, summary, success, history, ...(success && { lastSuccess: at }) }
+}
+
+export function folderIdFor(state, id) {
+  if (id === null) return null
+  requireValue(typeof id === "string" && state.folders?.some((folder) => folder.id === id), "Choose a folder in this inbox.")
+  return id
+}
+
+export function collectionColor(value) {
+  if (value == null) return undefined
+  requireValue(typeof value === "string" && /^#[\da-f]{6}$/i.test(value), "Choose a valid colour.")
+  return value.toLowerCase()
+}
+
+export function moveItem(state, item, id, actor = "you") {
+  const folderId = folderIdFor(state, id)
+  const result = { ...item, folderId, folderOverride: true }
+  if ((item.folderId ?? null) !== folderId) event(result, `Moved to ${state.folders?.find((folder) => folder.id === folderId)?.name ?? "Inbox"} by ${actor}`)
+  return result
+}
+
 function validateRecommendations(value) {
   const recommendations = list(value, 50, "Recommendations").map((entry) => {
     requireValue(entry && typeof entry === "object", "A recommendation must be an object.")
     const kind = option(entry.kind, ["reply", "task", "follow-up"], "recommendation type")
+    requireValue(entry.requiresHuman == null || (kind === "task" && typeof entry.requiresHuman === "boolean"), "Manual work must be a task.")
+    const dates = recommendationDates(entry)
+    requireValue(kind !== "follow-up" || !Object.keys(dates).length, "Recurring follow-ups have their own schedule.")
     return {
       id: text(entry.id, 150, "Recommendation ID"), kind,
       title: text(entry.title, 250, "Recommendation title"), body: text(entry.body, 12_000, "Recommendation body"),
       recipient: text(entry.recipient, 250, "Recipient", kind !== "reply"),
       schedule: kind === "follow-up" ? validateSchedule(entry.schedule) : undefined,
+      ...(entry.requiresHuman != null && { requiresHuman: entry.requiresHuman }),
+      ...dates,
     }
   })
   requireValue(new Set(recommendations.map((entry) => entry.id)).size === recommendations.length, "Recommendation IDs must be unique.")
   return recommendations
+}
+
+function recommendationDates({ availableAt, dueAt, taskLabel }, previous = {}) {
+  const changes = {
+    ...(availableAt !== undefined && { availableAt: availableAt === null ? null : date(availableAt, "Task start") }),
+    ...(dueAt !== undefined && { dueAt: dueAt === null ? null : date(dueAt, "Task deadline") }),
+    ...(taskLabel !== undefined && { taskLabel: text(taskLabel, 250, "Task label", true) }),
+  }
+  const updated = { ...previous, ...changes }
+  requireValue(!updated.availableAt || !updated.dueAt || updated.availableAt <= updated.dueAt, "The task must start on or before its deadline.")
+  return changes
 }
 
 function validate(input) {
@@ -110,6 +154,7 @@ function validate(input) {
     id, source, messages, findings, resolution, draft, recipient, themes, subtasks, recommendations,
     title: text(input.title, 250, "Title"), person: text(input.person, 200, "Person", true),
     theme: text(input.theme, 100, "Theme", true), due: date(input.due, "Response target", true),
+    appointmentAt: input.appointmentAt == null ? undefined : date(input.appointmentAt, "Appointment", true),
     reason: text(input.reason, 1000, "Reason", true), summary: text(input.summary, 3000, "Summary", true),
     disposition: option(input.disposition, dispositions, "disposition"),
     priority: option(input.priority || "normal", priorities, "priority"),
@@ -122,7 +167,8 @@ const compareMessages = (a, b) => a.date.localeCompare(b.date) || a.id.localeCom
 const fingerprint = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 const versionRecommendation = (action, { messages, findings, url, reviewedReplyId }) => ({
   ...action,
-  basis: fingerprint([...(action.schedule ? [action] : [messages, findings, url, action]), ...(reviewedReplyId ? [reviewedReplyId] : [])]),
+  basis: fingerprint(action.userAdded ? [action]
+    : [...(action.schedule ? [action] : [messages, findings, url, action]), ...(reviewedReplyId ? [reviewedReplyId] : [])]),
 })
 
 export const cancelAction = (action, result) => ({ ...action, status: "cancelled", result, finishedAt: now(), ...(action.schedule ? { nextRunAt: null } : {}) })
@@ -131,6 +177,10 @@ export function addActionNextSteps(item, action, input, at) {
   if (input == null) return item
   const nextSteps = validateRecommendations(input)
   if (!nextSteps.length || item.closedAt || !isCurrentAction(item, action)) return item
+  return appendRecommendations(item, nextSteps, at)
+}
+
+function appendRecommendations(item, nextSteps, at) {
   const current = itemRecommendations(item).map((entry) => entry.title ? entry : { ...entry, title: "Agent task" })
   const ids = new Set(current.map((entry) => entry.id))
   requireValue(!nextSteps.some((entry) => ids.has(entry.id)), "Next steps need new recommendation IDs.")
@@ -139,28 +189,62 @@ export function addActionNextSteps(item, action, input, at) {
   return next
 }
 
-export function addContextReply(state, item, input) {
-  const body = text(input.body, 4000, "Reply")
-  const unresolved = input.unresolved === true
-  const note = input.guidance && {
-    source: item.source,
-    scope: text(input.guidance.scope, 120, "Message type"),
-    body: text(input.guidance.body, 2000, "Guidance"),
+export function addItemTask(item, queue, input, actor = "you") {
+  requireValue(!item.closedAt, "Reopen the item before adding a task.")
+  const { title, body, availableAt, dueAt, requiresHuman } = input
+  const [task] = validateRecommendations([{ id: randomUUID(), kind: "task", title, body: body || title, availableAt, dueAt, requiresHuman }])
+  const duplicate = pendingRecommendations(item, queue).find((entry) => entry.kind === "task" && entry.title.toLowerCase() === task.title.toLowerCase())
+  if (duplicate) {
+    return availableAt === undefined && dueAt === undefined ? item
+      : scheduleTask(item, queue, { id: duplicate.id, basis: duplicate.basis, availableAt, dueAt }, actor)
   }
-  const sameScope = (entry) => entry.source === note.source && entry.scope.toLowerCase() === note.scope.toLowerCase()
+  const next = appendRecommendations(item, [{ ...task, userAdded: true }], now())
+  event(next, `Task added by ${actor}: ${task.title}`)
+  return next
+}
+
+function guidanceNote(item, input) {
+  return {
+    source: item.source,
+    scope: text(input.scope, 120, "Message type"),
+    body: text(input.body, 2000, "Guidance"),
+  }
+}
+
+const sameGuidanceScope = (entry, note) => entry.source === note.source && entry.scope.toLowerCase() === note.scope.toLowerCase()
+const replaceGuidance = (guidance, note) => [...guidance.filter((entry) => !sameGuidanceScope(entry, note)), note]
+
+export function saveGuidance(state, item, input) {
+  const note = guidanceNote(item, input)
+  return { note, guidance: replaceGuidance(state.guidance ?? [], note) }
+}
+
+export function addContextReply(state, item, input, { coordinator = false } = {}) {
+  const attachments = input.attachments ?? []
+  const body = text(input.body, 4000, "Message", attachments.length > 0)
+  const unresolved = input.unresolved === true
+  const note = input.guidance && guidanceNote(item, input.guidance)
+  const id = input.messageId ?? randomUUID()
+  requireValue(typeof id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id), "Invalid message ID.")
+  const existing = item.replies?.find((reply) => reply.id === id)
+  if (existing) {
+    requireValue(existing.body === body && JSON.stringify(existing.attachments ?? []) === JSON.stringify(attachments), "This message ID was already used.")
+    return state
+  }
   const guidance = state.guidance || []
   const previous = pendingContextReply(item)
-  if (previous?.body === body && previous.unresolved === unresolved && previous.guidanceScope === note?.scope &&
-    (!note || guidance.find(sameScope)?.body === note.body)) return state
+  if (input.messageId == null && !attachments.length && !previous?.attachments?.length && previous?.body === body && previous.unresolved === unresolved && previous.guidanceScope === note?.scope &&
+    (!note || guidance.find((entry) => sameGuidanceScope(entry, note))?.body === note.body)) return state
 
-  const reply = { id: randomUUID(), date: now(), body, unresolved, guidanceScope: note?.scope }
+  const reply = { id, date: now(), body, unresolved, guidanceScope: note?.scope, ...(attachments.length && { attachments }) }
   const updated = { ...item, replies: [...(item.replies || []), reply] }
+  if (coordinator) updated.reviewedReplyId = reply.id
   if (unresolved) Object.assign(updated, { closedAt: null, closedBy: null, closureSourceDate: null, resolution: null })
   event(updated, unresolved && item.closedAt ? "Reopened with a reply from you" : "Context added by you")
-  const queue = state.queue.map((action) => action.itemId === item.id && ["approved", "ready", "scheduled"].includes(action.status)
+  const queue = coordinator ? state.queue : state.queue.map((action) => action.itemId === item.id && ["approved", "ready", "scheduled"].includes(action.status)
     ? cancelAction(action, "You added context. Review the revised proposal before approving it.") : action)
   return { ...state, items: state.items.map((entry) => entry.id === item.id ? updated : entry), queue,
-    guidance: note ? [...guidance.filter((entry) => !sameScope(entry)), note] : guidance }
+    guidance: note ? replaceGuidance(guidance, note) : guidance }
 }
 
 export function ingest(state, rawItems) {
@@ -169,7 +253,10 @@ export function ingest(state, rawItems) {
   const items = new Map(state.items.map((item) => [item.id, item]))
   let updated = 0
   for (const [index, entry] of incoming.entries()) {
+    if (state.movedItems?.some(({ id }) => id === entry.id)) continue
     const previous = items.get(entry.id)
+    const suppliedFolder = rawItems[index].folderId
+    const folderId = suppliedFolder === undefined ? previous?.folderId : folderIdFor(state, suppliedFolder)
     const { reviewReplyId, reviewResponse } = rawItems[index]
     const latestReply = previous?.replies?.at(-1)
     const awaitingReview = previous && pendingContextReply(previous)
@@ -182,7 +269,10 @@ export function ingest(state, rawItems) {
       ? { ...reply, agentReply, agentReplyAt: now() } : reply) : previous?.replies
     const incomingMessages = previous?.enrichment ? entry.messages.filter((message) => message.id !== entry.id) : entry.messages
     const messages = [...new Map([...(previous?.messages || []), ...incomingMessages].map((message) => [message.id, message])).values()].sort(compareMessages)
-    const subtasks = entry.subtasks?.map((task) => ({ ...task, done: previous?.subtasks?.find((old) => old.id === task.id)?.done ?? false })) ?? previous?.subtasks
+    const subtasks = entry.subtasks?.map((task) => {
+      const old = previous?.subtasks?.find((entry) => entry.id === task.id)
+      return { ...task, title: old?.titleOverride ?? task.title, titleOverride: old?.titleOverride, done: old?.done ?? false, dismissal: old?.dismissal }
+    }) ?? previous?.subtasks
     const proof = entry.resolution && messages.find((message) => message.id === entry.resolution.messageId)
     const validProof = proof && proof.body.includes(entry.resolution.quote)
     const resolvedAtSource = validProof && previous?.closedBy !== "dismissed"
@@ -192,8 +282,17 @@ export function ingest(state, rawItems) {
     requireValue(!entry.resolution || repeatedProof || !messages.some((message) => message.date > proof.date), "Resolution evidence must come from the latest activity.")
     const reportedUnresolved = previous?.replies?.findLast((reply) => reply.unresolved)
     requireValue(!validProof || !reportedUnresolved || proof.date > reportedUnresolved.date, "Resolution evidence must be newer than the user's unresolved update.")
-    const recommendations = (entry.recommendations ?? previous?.recommendations)?.map(({ basis: _oldBasis, ...action }) =>
-      versionRecommendation(action, { ...entry, messages, reviewedReplyId }))
+    let incoming = entry.recommendations ?? previous?.recommendations
+    if (entry.recommendations) {
+      const kept = previous?.recommendations?.filter((task) => task.userAdded) ?? []
+      incoming = [...new Map([...entry.recommendations, ...kept].map((task) => [task.id, task])).values()]
+    }
+    const recommendations = incoming?.map(({ basis: _oldBasis, ...action }) => {
+      const edit = (previous?.taskEdits ?? []).find(({ id, kind }) => id === action.id && (kind ? kind === action.kind : action.kind !== "reply"))
+      const merged = edit ? { ...action, ...edit } : action
+      if (merged.availableAt && merged.dueAt && merged.availableAt > merged.dueAt) merged.availableAt = merged.dueAt
+      return versionRecommendation(merged, { ...entry, messages, reviewedReplyId })
+    })
     const basisFields = [messages, entry.findings, entry.proposal, entry.recipient, entry.draft, entry.url]
     if (recommendations) basisFields.push(recommendations)
     if (reviewedReplyId) basisFields.push(reviewedReplyId)
@@ -201,12 +300,18 @@ export function ingest(state, rawItems) {
     const reopened = previous?.closedAt && newSourceActivity && entry.reopen && !validProof
     const closedAt = resolvedAtSource ? previous?.closedAt || now() : reopened ? null : previous?.closedAt || null
     const result = {
-      ...entry, messages, themes: entry.themes ?? previous?.themes, subtasks, recommendations, enrichment: previous?.enrichment,
+      ...entry, ...previous?.corrections, corrections: previous?.corrections,
+      folderId: previous?.folderOverride ? previous.folderId : folderId, folderOverride: previous?.folderOverride,
+      messages, themes: entry.themes ?? previous?.themes, appointmentAt: entry.appointmentAt ?? previous?.appointmentAt,
+      subtasks, recommendations, enrichment: previous?.enrichment,
       basis, closedAt, resolution: resolvedAtSource ? entry.resolution : reopened ? null : previous?.resolution || null,
       closedBy: resolvedAtSource ? "source" : reopened ? null : previous?.closedBy || null,
       closureSourceDate: resolvedAtSource ? proof.date : reopened ? null : previous?.closureSourceDate || null,
       activity: previous?.activity || [], result: previous?.result || "",
       overrides: previous?.overrides || {}, replies, reviewedReplyId,
+      taskEdits: previous?.taskEdits,
+      dismissedDrafts: previous?.dismissedDrafts,
+      dismissedTasks: previous?.dismissedTasks,
       findingsAt: entry.findings.length && JSON.stringify(entry.findings) !== JSON.stringify(previous?.findings) ? now() : previous?.findingsAt,
       subtasksAt: subtasks?.length && JSON.stringify(subtasks) !== JSON.stringify(previous?.subtasks) ? now() : previous?.subtasksAt,
     }
@@ -232,7 +337,7 @@ export function ingest(state, rawItems) {
   return { ...state, items: [...items.values()], queue, updated }
 }
 
-export function addManual(state, input) {
+export function addManual(state, input, actor = "you") {
   const id = "manual:" + randomUUID()
   const captured = input.text != null
   const body = captured ? text(input.text, 3000, "Item text") : input.body || ""
@@ -240,16 +345,23 @@ export function addManual(state, input) {
   const title = captured ? (headline.length > 120 ? headline.slice(0, 119).join("") + "…" : headline.join("")) : input.title
   const date = now()
   const { updated, ...next } = ingest(state, [{
-    id, source: "manual", title, theme: input.theme,
+    id, source: "manual", title, theme: input.theme, folderId: input.folderId,
     disposition: "Must act", priority: input.priority || "normal", due: input.due,
-    summary: captured ? "" : input.body, proposal: input.proposal,
+    summary: captured ? "" : input.body, proposal: input.proposal, recommendations: input.recommendations,
     messages: [{ id, author: "You", body, date }],
   }])
   const item = next.items.at(-1)
   item.activity = []
-  event(item, "Added by you")
+  event(item, `Added by ${actor}`)
   if (captured) item.enrichment = { requestedAt: date, completedAt: null }
   return { state: next, item }
+}
+
+export function addManualTask(state, { title, taskTitle, body, folderId }, actor) {
+  const result = addManual(state, { title, body, folderId,
+    recommendations: [{ id: "task", kind: "task", title: taskTitle || title, body: body || taskTitle || title }] }, actor)
+  result.item.folderOverride = true
+  return result
 }
 
 export function enrichmentWork(state) {
@@ -282,16 +394,101 @@ export function makeAction(item, input, at = Date.now()) {
     id: randomUUID(), itemId: item.id, recommendationId: entry.id, title: entry.title, kind: entry.kind,
     basis: entry.basis, status: entry.schedule ? "scheduled" : "approved", date: new Date(at).toISOString(),
     body, recipient: entry.recipient || "", ...(entry.schedule ? { schedule: entry.schedule, nextRunAt, runs: [] } : {}),
+    ...(entry.requiresHuman != null && { requiresHuman: entry.requiresHuman }),
   }
+}
+
+export function editTaskRecommendation(item, id, { title, body, ...timing }, actor = "coop") {
+  const recommendations = itemRecommendations(item)
+  const scheduling = Object.keys(timing).length > 0
+  const entry = recommendations.find((candidate) => candidate.id === id && (scheduling ? candidate.kind !== "follow-up" : candidate.kind !== "reply"))
+  requireValue(entry && !item.closedAt, "This task is no longer available.")
+  const changes = {
+    ...(title && { title: text(title, 250, "Task title") }),
+    ...(body && { body: text(body, 12_000, "Task details") }),
+    ...recommendationDates(timing, entry),
+  }
+  if (Object.entries(changes).every(([key, value]) => (entry[key] ?? null) === value)) return item
+  const edits = item.taskEdits ?? []
+  const edit = { ...edits.find((candidate) => candidate.id === id), id, kind: entry.kind, ...changes }
+  const updated = {
+    ...item,
+    recommendations: recommendations.map((candidate) => candidate === entry ? versionRecommendation({ ...entry, ...edit, basis: undefined }, item) : candidate),
+    proposalHistory: proposalVersions(item),
+    taskEdits: [...edits.filter((candidate) => candidate.id !== id), edit],
+  }
+  updated.proposalHistory = proposalVersions(updated, now())
+  const label = scheduling ? "Task timing updated" : "Task updated"
+  event(updated, `${label} by ${actor}: ${changes.taskLabel || changes.title || entry.taskLabel || entry.title || "Agent task"}`)
+  return updated
+}
+
+export function scheduleTask(item, queue, input, actor) {
+  const { id, basis, availableAt, dueAt, taskLabel } = input ?? {}
+  requireValue(pendingRecommendations(item, queue).some((task) => task.kind !== "follow-up" && task.id === id && task.basis === basis),
+    "This task changed or is no longer available.")
+  requireValue(availableAt !== undefined || dueAt !== undefined, "Choose a task start date or deadline.")
+  return editTaskRecommendation(item, id, { availableAt, dueAt, taskLabel }, actor)
+}
+
+export function dismissDraft(item, queue, { id, basis } = {}) {
+  const entry = pendingRecommendations(item, queue).find((candidate) => candidate.kind === "reply" && candidate.id === id && candidate.basis === basis)
+  requireValue(entry && !item.closedAt, "This draft is no longer available to dismiss.")
+  return { ...item, proposalHistory: proposalVersions(item), dismissedDrafts: [...(item.dismissedDrafts ?? []), { id, basis, at: now() }] }
+}
+
+export function dismissTask(state, item, { type, id, basis }, { actor = "you", note = "" } = {}) {
+  requireValue(!item.closedAt, "This item is already closed.")
+  let next = { ...item }
+  let queue = state.queue
+  const dismissal = { at: now(), actor, note: text(note, 2000, "Dismissal note", true) }
+  if (type === "subtask") {
+    const task = item.subtasks?.find((entry) => entry.id === id && !entry.done && !entry.dismissal)
+    requireValue(task, "This task is no longer available to dismiss.")
+    next.subtasks = item.subtasks.map((entry) => entry === task ? { ...entry, dismissal } : entry)
+  } else if (type === "action") {
+    const task = queue.find((entry) => entry.id === id && entry.itemId === item.id && entry.kind !== "reply" &&
+      ["approved", "ready", "scheduled", "needs-review"].includes(entry.status))
+    requireValue(task, "This task is no longer available to dismiss.")
+    const recommendationId = actionRecommendationId(task)
+    const history = proposalVersions(item)
+    if (history.some((entry) => entry.id === recommendationId && entry.basis === task.basis)) {
+      next.proposalHistory = history
+      next.dismissedTasks = [...(item.dismissedTasks ?? []), { id: recommendationId, basis: task.basis, ...dismissal }]
+    }
+    queue = queue.map((entry) => entry === task ? { ...task, status: "dismissed", dismissal, nextRunAt: null } : entry)
+  } else {
+    requireValue(type === "proposal", "Choose a task to dismiss.")
+    const task = pendingRecommendations(item, queue).find((entry) => entry.kind !== "reply" && entry.id === id && entry.basis === basis)
+    requireValue(task, "This task is no longer available to dismiss.")
+    next = { ...item, proposalHistory: proposalVersions(item), dismissedTasks: [...(item.dismissedTasks ?? []), { id, basis, ...dismissal }] }
+  }
+  return { ...state, items: state.items.map((entry) => entry.id === item.id ? next : entry), queue }
 }
 
 export function actionIsReady(action, at = Date.now()) {
   return action.status === "ready" || (action.status === "scheduled" && Date.parse(action.nextRunAt) <= at && followUpStillOpen(action.schedule, at))
 }
 
-export function finishManually(action) {
-  requireValue(["approved", "ready", "scheduled"].includes(action.status), "This action is no longer available to complete manually.")
-  return { ...action, status: "done", completedBy: "user", finishedAt: now(), ...(action.schedule ? { nextRunAt: null } : {}) }
+export function resolveDelegationReview(state, item, actionId, status, actor = "you") {
+  requireValue(status === "reviewed" || status === "dismissed", "Choose how to close the review.")
+  const action = state.queue.find((entry) => entry.id === actionId && entry.itemId === item.id)
+  if (action?.delegation?.review?.status === status) return state
+  requireValue(!item.closedAt && needsDelegationReview(action), "This run review is no longer open.")
+  const updated = { ...item }
+  event(updated, `${status === "reviewed" ? "Run reviewed" : "Run review dismissed"} by ${actor}: ${action.title || "Agent task"}`)
+  const review = { status, at: updated.activity[0].date, actor }
+  return { ...state,
+    items: state.items.map((entry) => entry.id === item.id ? updated : entry),
+    queue: state.queue.map((entry) => entry === action ? { ...action, delegation: { ...action.delegation, review } } : entry),
+  }
+}
+
+export function finishManually(action, label) {
+  requireValue(["approved", "ready", "scheduled"].includes(action.status) || (action.delegation && action.status === "needs-review"), "This action is no longer available to complete manually.")
+  const outcomeLabel = text(label, 120, "Outcome label", true)
+  return { ...action, status: "done", completedBy: "user", finishedAt: now(), ...(action.schedule ? { nextRunAt: null } : {}),
+    ...(outcomeLabel && { outcomeLabel }) }
 }
 
 export function finishAction(action, item, outcome, result, at = Date.now()) {
@@ -322,15 +519,45 @@ export function expireSchedules(state, at = Date.now()) {
   return queue.some((entry, index) => entry !== state.queue[index]) ? { ...state, queue } : state
 }
 
-export function patchItem(item, input) {
+export function correctItem(item, input, actor) {
+  const title = text(input.title, 250, "Item title", true)
+  const summary = text(input.summary, 3000, "Item summary", true)
+  requireValue(title || summary, "Say what should be corrected on the item.")
+  const changes = { ...(title && { title }), ...(summary && { summary }) }
+  if (Object.entries(changes).every(([key, value]) => item[key] === value)) return item
+  const updated = { ...item, ...changes, corrections: { ...item.corrections, ...changes } }
+  event(updated, `Item corrected by ${actor}`)
+  return updated
+}
+
+export function patchItem(item, input, { actor = "you", queue = [] } = {}) {
   const result = { ...item, overrides: { ...item.overrides } }
   if (input.disposition != null) result.overrides.disposition = option(input.disposition, dispositions, "disposition")
-  if (input.priority != null) result.overrides.priority = option(input.priority, priorities, "priority")
+  if (input.priority != null) {
+    result.overrides.priority = option(input.priority, priorities, "priority")
+    if (input.priority === "urgent") delete result.overrides.clearedEscalationDue
+  }
   if (input.theme != null) result.overrides.theme = text(input.theme, 100, "Theme", true)
-  if (input.due != null) result.overrides.due = date(input.due, "Response target", true)
+  if (input.due != null) {
+    const due = date(input.due, "Response target", true)
+    if (due !== (item.overrides?.due ?? item.due ?? "")) {
+      result.overrides.due = due
+      event(result, `Response deadline ${due ? "updated" : "cleared"} by ${actor}`)
+    }
+  }
+  if (input.appointmentAt != null) result.overrides.appointmentAt = date(input.appointmentAt, "Appointment", true)
+  if (input.clearEscalation === true && !item.closedAt) {
+    const at = Date.now()
+    const deadline = itemDeadline(result, pendingRecommendations(result, queue, at).filter((task) => !isUpcomingTask(task, at)))
+    const urgent = (result.overrides.priority ?? result.priority) === "urgent"
+    const overdue = Date.parse(deadline) < at && result.overrides.clearedEscalationDue !== deadline
+    if (urgent) result.overrides.priority = "normal"
+    if (overdue) result.overrides.clearedEscalationDue = deadline
+    if (urgent || overdue) event(result, `Escalation cleared by ${actor}`)
+  }
   if (input.subtask != null) {
     const { id, done } = input.subtask
-    const task = item.subtasks?.find((subtask) => subtask.id === id)
+    const task = item.subtasks?.find((subtask) => subtask.id === id && !subtask.dismissal)
     requireValue(task && typeof done === "boolean", "Choose a subtask and its completion status.")
     if (task.done !== done) {
       result.subtasks = item.subtasks.map((subtask) => subtask.id === id ? { ...task, done } : subtask)
@@ -342,14 +569,16 @@ export function patchItem(item, input) {
     result.closedAt = now()
     result.closedBy = dismissed ? "dismissed" : "user"
     result.closureSourceDate = item.messages.at(-1)?.date || result.closedAt
-    event(result, dismissed ? "Dismissed by you" : "Marked done by you")
+    event(result, dismissed ? `Dismissed by ${actor}` : `Marked done by ${actor}`)
   } else if (input.done === false && item.closedAt) {
     result.closedAt = null
     result.closedBy = null
     result.resolution = null
-    event(result, item.closedBy === "dismissed" ? "Restored by you" : "Reopened by you")
-  } else if (JSON.stringify(result.overrides) !== JSON.stringify(item.overrides)) event(result, "Triage updated by you")
-  return result
+    event(result, item.closedBy === "dismissed" ? `Restored by ${actor}` : `Reopened by ${actor}`)
+  } else if (["disposition", "priority", "theme", "appointmentAt"].some((key) => (key !== "priority" || input.priority != null) && result.overrides[key] !== item.overrides?.[key])) {
+    event(result, `Triage updated by ${actor}`)
+  }
+  return input.title === undefined ? result : correctItem(result, { title: input.title }, actor)
 }
 
 export function dismissProcessed(state, { disposition, ids } = {}) {

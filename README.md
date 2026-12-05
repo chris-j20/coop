@@ -22,13 +22,59 @@ npm start
 
 Open [coop](http://127.0.0.1:4357). Use **Request review** to flag an initial pass for your agent. The default lookback is 60 days and the default review cadence is 30 minutes. Change both in Settings. The HTTP server needs to be running while agents submit work.
 
-Use the inbox switcher at the top left to create or switch inboxes. The default inbox is **Personal**, including data from earlier versions. Each inbox has its own items, queue, history, saved guidance and review settings in the private local dataset.
+Use the inbox switcher at the top left to create or switch inboxes. The default inbox is **Personal**. Each inbox has its own items, queue, history, saved guidance and review settings in the private local dataset.
+
+Use **Settings → Inboxes** to create and rename inboxes and their folders. Browse folders in the Inbox and move an item from its **Triage** dialog. In the main Inbox composer, ask coop to add a task, request a review, correct an item, or dismiss it. **Activity** shows recent reviews, handoffs, and manual changes across the current view.
+
+## Migrate from Codigest
+
+Coop can open a copy of your Codigest dataset, including its inboxes, items, drafts, queue, and local Git history. The original stays available as a backup.
+
+1. Stop Codigest and Coop. Pause any Codigest review jobs or workers before switching them over.
+2. From the Coop checkout, after installing dependencies and building, copy the data to a fresh directory outside both source checkouts. If `CODIGEST_DATA_DIR` is set in Codigest's service setup, use that path for `codigest_data`. If Coop already has data, choose a different destination. The copy does not merge datasets.
+
+   ```sh
+   codigest_data="${CODIGEST_DATA_DIR:-$HOME/.local/share/codigest/data}"
+   coop_data="${COOP_DATA_DIR:-$HOME/.local/share/coop/data}"
+   if [ ! -f "$codigest_data/digest.json" ] || [ -e "$codigest_data/.codigest.lock" ]; then
+     printf '%s\n' 'Check the Codigest data path and make sure Codigest has stopped.' >&2
+   elif [ -e "$coop_data" ] || [ -L "$coop_data" ]; then
+     printf '%s\n' 'Choose a fresh destination for the Coop copy.' >&2
+   else
+     mkdir -p "$(dirname "$coop_data")" && cp -pR "$codigest_data" "$coop_data" &&
+       COOP_DATA_DIR="$coop_data" npm start
+   fi
+   ```
+
+3. Open Coop and check your inboxes and outstanding work. Keep the copied dataset in its own local Git repository with no remotes. If you chose a custom destination, set `COOP_DATA_DIR` in the service that starts Coop. Review **Settings → Sources**, **Agents**, and **Reviews** before enabling jobs again. Update any worker you keep to use Coop's CLI and `COOP_INBOX`.
+
+## Connect agents
+
+Open **Settings → Agents** to enable ChatGPT or Claude and verify the local connection. Sign in on the computer running coop with `codex login` for ChatGPT or `claude auth login` for Claude Code. Use `COOP_CODEX_BIN` or `COOP_CLAUDE_BIN` if coop needs a specific CLI executable.
+
+**Pause all agents** stops coop’s coordinator turns, new job claims, and automatic review requests while keeping provider connections, sources, and schedules saved. Review workers can check `agentsPaused` in the CLI work response before beginning a scan.
+
+Choose a verified provider as the inbox’s orchestrator. **New headless session** starts with your first message to the coordinator. **Use an existing session** checks the ID against the runtime’s local history. Use a Codex thread ID or Claude Code session UUID from the server computer. **Message coop** sends the selected item’s context to that coordinator for a reply or a local update such as completing a task, updating its instructions, or recording activity.
+
+For approved tasks, the orchestrator chooses a project thread, a Codex subagent, or a simple direct response. Work requiring a connected source can go to the review or agent queue. The item history shows the handoff, agent messages, and elapsed time. After a Codex turn, review the result before marking the task done.
+
+To enable project threads, add `projects.json` to the private coop data directory (or set `COOP_PROJECTS_FILE`) and restart coop. Each key is a project ID, and each entry provides a display name, absolute folder path, and a description the orchestrator uses when choosing a project. Start Codex Desktop and add the same folders as local projects to group the new threads in its sidebar. Verify ChatGPT in **Settings → Agents** to let coop start Codex threads and subagents.
+
+```json
+{
+  "studio": { "name": "Studio", "path": "/absolute/path/to/studio", "description": "The studio app and its test suite" }
+}
+```
 
 ## Give your agent the workflow
 
-Keep the list of accounts, source scope, and reading rules in the agent's own local configuration. For the first pass, ask the agent to review received and sent mail from the Gmail and Outlook accounts it can already access. Require it to state which sources it checked and any gaps.
+Use **Settings → Sources** to choose apps and save source-specific advice for each inbox. Keep access credentials in the agent’s integrations. Existing agent configuration supplies coverage until sources are saved in coop.
 
 Have a scheduled agent session run `node server/cli.js work` from this checkout. It returns the selected inbox, review request, lookback, outstanding items, replies awaiting review, saved guidance, manual notes awaiting enrichment, and count of actions released for execution. The agent can also initiate a review of its own. Use a single review worker per inbox. The UI requests reviews on each inbox's configured schedule, and your separate agent runner determines when they are picked up.
+
+The work response includes `sourceCoverage`. When configured, review only enabled sources and follow their advice. A coordinator can also queue a source review from **Message coop**. The pending message appears in `contextReviews`, with `reviewSource` when the request names a specific app. The review worker reports what it checked and any access gaps.
+
+The work response also lists the current inbox's `folders`. Include the matching `folderId` when ingesting a reviewed item. Omit it when the correct folder is unclear. A move made from the app takes precedence over later reviews.
 
 Run `node server/cli.js inboxes` to find the inbox IDs. Set `COOP_INBOX` for every command in each worker so its reads and writes target the same inbox. The CLI defaults to `personal`, independent of the inbox open in the browser.
 
@@ -79,7 +125,7 @@ An import can look like this.
     {
       "id": "gmail:sample-thread",
       "source": "gmail",
-      "title": "Reply to repair quote",
+      "title": "Repair quote and availability",
       "person": "Riley Carter",
       "theme": "Home",
       "disposition": "Must act",
@@ -110,11 +156,15 @@ An import can look like this.
 }
 ```
 
+Use the lasting subject for the item title. Put specific next steps in its tasks or drafts so the item still makes sense when a step is completed, deferred, or dismissed. A title edited in Triage or through the coordinator persists across source reviews.
+
 Use `urgent`, `today`, `normal`, or `low` for priority. Supported source IDs are `gmail`, `outlook`, `slack`, `linear`, `figma`, `notion`, `calendar`, `agent`, and `manual`. Set `source` on individual messages and findings when a case has multiple sources. Use `proposal` for an agent task. Fields describing the current recommendation are replaced by each update, while messages merge by ID and user triage edits persist.
 
 ### Multiple actions and scheduled checks
 
-Use a `recommendations` array when a case has more than one next step. Give each recommendation a stable `id`, `title`, `body`, and `kind`. Use `task` for one-time work, `reply` with a `recipient` for an exact draft, or `follow-up` for a recurring read-only check. An explicit `recommendations` array takes precedence over `draft` and `proposal`. Use an empty array when those recommendations are obsolete.
+Use a `recommendations` array when a case has more than one next step. Give each recommendation a stable `id`, `title`, `body`, and `kind`. Use `task` for one-time work, `reply` with a `recipient` for an exact draft, or `follow-up` for a recurring read-only check. Set `requiresHuman: true` on tasks that a person must do. Use `appointmentAt` on items for confirmed appointments, using an ISO date and time. An explicit `recommendations` array takes precedence over `draft` and `proposal`. Use an empty array when those recommendations are obsolete.
+
+For tasks or unsent drafts that should surface later, set `availableAt` to the action date and optionally `dueAt` to the deadline, both as ISO timestamps with offsets. Use the earliest actionable date, such as when bookings open. Keep an associated draft in the reply recommendation body and use `taskLabel` if it needs a short action title. Coop keeps it Upcoming until `availableAt`, then makes it available for approval.
 
 A daily check can look like this.
 

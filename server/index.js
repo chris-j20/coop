@@ -6,10 +6,17 @@ import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { openStore } from "./store.js"
+import { parseAttachments, saveAttachments, serveAttachment } from "./attachments.js"
 import { openInboxes } from "./inboxes.js"
-import { actionIsReady, addActionNextSteps, addContextReply, addManual, cancelAction, dismissProcessed, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, ingest, makeAction, now, patchItem, requireValue, text } from "./digest.js"
+import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
+import { applyCoordinatorResult, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator } from "./coordinator.js"
+import { delegateAction, loadProjects } from "./delegation.js"
+import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
+import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, collectionColor, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, requireValue, resolveDelegationReview, reviewSources, scheduleTask, text } from "./digest.js"
 import { demo } from "./demo.js"
-import { actionRecommendationId, isActiveAction, isCurrentAction, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
+import { agentProviders } from "../shared/agents.js"
+import { actionRecommendationId, isActiveAction, isCurrentAction, isUpcomingTask, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
+import { folderPaths } from "../shared/folders.js"
 
 const args = new Set(process.argv.slice(2))
 const demoMode = args.has("--demo")
@@ -22,6 +29,9 @@ const inboxes = openInboxes(store)
 const app = express()
 const server = createServer(app)
 const api = express.Router()
+const coordinatorRuns = new Map()
+const delegatedRuns = new Map()
+const projects = loadProjects(directory)
 app.disable("x-powered-by")
 
 const localHosts = new Set(["localhost:" + port, "127.0.0.1:" + port])
@@ -62,10 +72,26 @@ app.use((req, res, next) => {
   next()
 })
 app.use("/api", (req, res, next) => { res.set("Cache-Control", "no-store"); next() })
-app.use("/api", express.json({ limit: "8mb" }), api)
+const json = express.json({ limit: "8mb" })
+const messageJson = express.json({ limit: "24mb" })
+app.use("/api", (req, res, next) => (req.method === "POST" && /^\/(?:inbox|items\/[^/]+)\/replies\/?$/.test(req.path) ? messageJson : json)(req, res, next), api)
 
-api.get("/inboxes", (_, res) => res.json({ inboxes: inboxes.list() }))
-api.post("/inboxes", (req, res) => res.status(201).json(inboxes.create(req.body?.name)))
+const inboxDirectory = () => inboxes.list().map((entry) => ({ ...entry, folders: inboxes.get(entry.id).get().folders ?? [] }))
+const otherInboxes = (id) => inboxDirectory().filter((entry) => entry.id !== id)
+  .map(({ id, name, folders }) => ({ id, name, folders: folderPaths(folders).map(({ id, path }) => ({ id, path })) }))
+
+api.get("/inboxes", (_, res) => res.json({ inboxes: inboxDirectory(), deleted: inboxes.listDeleted() }))
+api.post("/inboxes", (req, res) => res.status(201).json(inboxes.create(req.body?.name, req.body?.color)))
+api.patch("/inboxes/:id", (req, res) => res.json(inboxes.update(req.params.id, req.body ?? {})))
+api.delete("/inboxes/:id", (req, res) => {
+  requireValue(!coordinatorRuns.has(req.params.id), "This inbox has work in progress.")
+  res.json(inboxes.remove(req.params.id))
+})
+api.post("/inboxes/:id/restore", (req, res) => {
+  const { id } = inboxes.restore(req.params.id)
+  res.json(inboxDirectory().find((entry) => entry.id === id))
+})
+api.get("/attachments/:id", (req, res, next) => serveAttachment(store.folder, req, res, next))
 api.use((req, res, next) => {
   const inbox = inboxes.get(req.get("X-Coop-Inbox"))
   if (!inbox) return res.status(404).json({ error: "Unknown inbox. Check its ID and try again." })
@@ -80,25 +106,161 @@ function getItem(state, id) {
 }
 
 function status(inbox) {
-  return { ...inbox.get(), demo: demoMode, inbox: inbox.info }
+  const state = inbox.get()
+  const turn = coordinatorRuns.get(inbox.info.id)
+  return { ...state, demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
+    coordinatorBusy: Boolean(turn), coordinatorWorkingOn: turn?.itemId ?? null, coordinatorMessageId: turn?.messageId ?? null }
 }
 
-function requestScan(inbox, state) {
-  const scans = { ...state.scans, requestedAt: state.scans.requestedAt || now() }
+function requestScan(inbox, state, type = "requested") {
+  const scans = recordReview(state.scans, type)
+  if (scans === state.scans) return state
   return inbox.save({ ...state, scans }, "Request digest review")
 }
 
 api.get("/state", (req, res) => res.json(status(req.inbox)))
+
+function saveFolder(inbox, id, input) {
+  const state = inbox.get()
+  const folders = state.folders ?? []
+  if (id) folderIdFor(state, id)
+  const previous = folders.find((folder) => folder.id === id)
+  const name = text(input.name ?? previous?.name, 60, "Folder name")
+  const parentId = previous ? previous.parentId ?? null : folderIdFor(state, input.parentId ?? null)
+  requireValue(!folders.some((folder) => folder.id !== id && (folder.parentId ?? null) === parentId && folder.name.toLowerCase() === name.toLowerCase()), "A folder already has that name here.")
+  const color = input.color === undefined ? previous?.color : collectionColor(input.color)
+  const folder = { id: id ?? randomUUID(), name, ...(parentId && { parentId }), ...(color && { color }) }
+  inbox.save({ ...state, folders: id ? folders.map((entry) => entry.id === id ? folder : entry) : [...folders, folder] }, id ? "Update folder" : "Create folder")
+  return folder
+}
+
+api.post("/folders", (req, res) => res.status(201).json(saveFolder(req.inbox, null, req.body ?? {})))
+api.patch("/folders/:id", (req, res) => res.json(saveFolder(req.inbox, req.params.id, req.body ?? {})))
+api.get("/folders", (req, res) => res.json(req.inbox.get().folders ?? []))
+
+function destinationLabel(id, folderId) {
+  requireValue(typeof id === "string" && id, "Choose an available inbox.")
+  const inbox = inboxes.get(id)
+  requireValue(inbox, "Choose an available inbox.")
+  const { folders } = inbox.get()
+  const folder = folderPaths(folders).find((entry) => entry.id === folderId)
+  requireValue(!folderId || folder, "Choose a folder in the destination inbox.")
+  return folder ? `${inbox.info.name} / ${folder.path}` : inbox.info.name
+}
+
+function captureTask(inbox, state, response, defaultFolderId, record) {
+  const destinationId = response.inboxId || inbox.info.id
+  const sameInbox = destinationId === inbox.info.id
+  const folderId = response.folderId === ":root" ? null : response.folderId || (sameInbox ? defaultFolderId ?? null : null)
+  const label = destinationLabel(destinationId, folderId)
+  const destination = sameInbox ? state : inboxes.get(destinationId).get()
+  const added = addManualTask(destination, { title: response.title, taskTitle: response.target, body: response.text, folderId }, "coop")
+  const location = { id: added.item.id, inboxId: destinationId, folderId }
+  const next = record(sameInbox ? added.state : state, location, `Added “${added.item.title}” to ${label}.`)
+  if (sameInbox) inbox.save(next, "Create task from coop")
+  else inboxes.saveStates(new Map([[inbox.info.id, next], [destinationId, added.state]]), "Create task in another inbox")
+}
+
+function agentSettings(inbox) {
+  return { paused: agentsPaused(), connections: store.get().connections ?? {}, orchestrator: inbox.get().orchestrator ?? null,
+    projects: [...projects.values()].map(({ id, name }) => ({ id, name })) }
+}
+
+const agentsPaused = () => store.get().agentsPaused === true
+
+function saveConnection(provider, value, message) {
+  const state = store.get()
+  store.save({ ...state, connections: { ...state.connections, [provider]: value } }, message)
+}
+
+function activeConnection(orchestrator) {
+  if (agentsPaused()) return null
+  const connection = store.get().connections?.[orchestrator?.provider]
+  return connection?.enabled && connection.checkedAt && !connection.error ? connection : null
+}
+
+function requireVerified(provider) {
+  requireValue(activeConnection({ provider }), "Verify this agent before choosing it as an orchestrator.")
+}
+
+api.get("/agents", (req, res) => res.json(agentSettings(req.inbox)))
+
+api.patch("/agents/pause", (req, res) => {
+  const paused = req.body?.paused
+  requireValue(typeof paused === "boolean", "Choose whether to pause agents.")
+  store.save({ ...store.get(), agentsPaused: paused }, paused ? "Pause all agents" : "Resume all agents")
+  if (paused) for (const controller of [...delegatedRuns.values(), ...Array.from(coordinatorRuns.values(), (turn) => turn.controller)]) controller.abort()
+  res.json(agentSettings(req.inbox))
+})
+
+api.patch("/agents/:provider", (req, res) => {
+  const { provider } = req.params
+  const enabled = req.body?.enabled
+  requireValue(Object.hasOwn(agentProviders, provider) && typeof enabled === "boolean", "Choose an agent and whether to enable it.")
+  if (Boolean(store.get().connections?.[provider]?.enabled) !== enabled) {
+    saveConnection(provider, { enabled }, `${enabled ? "Enable" : "Disable"} ${agentProviders[provider].name}`)
+  }
+  res.json(agentSettings(req.inbox))
+})
+
+api.post("/agents/:provider/verify", async (req, res) => {
+  requireValue(!agentsPaused(), "Resume agents before verifying a connection.")
+  const { provider } = req.params
+  requireValue(Object.hasOwn(agentProviders, provider), "Unknown agent.")
+  const connection = store.get().connections?.[provider]
+  requireValue(connection?.enabled, "Enable this agent first.")
+  const error = demoMode ? null : await verifyAgent(provider)
+  requireValue(!agentsPaused(), "Agents were paused during verification.")
+  requireValue(store.get().connections?.[provider] === connection, "The connection changed while you were verifying it. Try again.")
+  saveConnection(provider, { enabled: true, checkedAt: now(), error }, `Check ${agentProviders[provider].name} connection`)
+  res.json(agentSettings(req.inbox))
+})
+
+api.put("/orchestrator", async (req, res) => {
+  const { provider, mode, sessionId: value } = req.body ?? {}
+  const previous = req.inbox.get().orchestrator ?? null
+  let orchestrator = null
+  if (provider !== null) {
+    requireValue(typeof provider === "string" && Object.hasOwn(agentProviders, provider) && ["new", "existing"].includes(mode), "Choose an orchestrator and session type.")
+    requireVerified(provider)
+    const sessionId = mode === "existing" ? agentSessionId(provider, value) : previous?.provider === provider && previous.mode === "new" ? previous.sessionId : null
+    if (mode === "existing") {
+      requireValue(sessionId, "Enter a valid local session ID.")
+      const found = demoMode || await hasAgentSession(provider, sessionId).catch(() => false)
+      requireValue(found, `This session was not found in the local ${agentProviders[provider].runtime} history.`)
+      requireValue(!inboxes.list().some(({ id }) => {
+        if (id === req.inbox.info.id) return false
+        const other = inboxes.get(id).get().orchestrator
+        return other?.provider === provider && other.sessionId === sessionId
+      }), "This session is already assigned to another inbox.")
+      requireVerified(provider)
+    }
+    orchestrator = { provider, mode, sessionId }
+  }
+  const state = req.inbox.get()
+  requireValue((state.orchestrator ?? null) === previous, "The orchestrator changed while you were editing it. Try again.")
+  req.inbox.save({ ...state, orchestrator }, orchestrator ? "Set inbox orchestrator" : "Clear inbox orchestrator")
+  res.json(agentSettings(req.inbox))
+})
+
 api.get("/work", (req, res) => {
   const state = req.inbox.get()
+  const paused = agentsPaused()
   res.json({
     inbox: req.inbox.info,
-    scan: { ...state.scans, lookbackDays: state.settings.days },
-    outstanding: state.items.filter((item) => !item.closedAt && !pendingContextReply(item) && ["Must act", "Can contribute"].includes(item.overrides.disposition || item.disposition)),
-    contextReviews: state.items.filter(pendingContextReply),
+    agentsPaused: paused,
+    scan: { ...state.scans, ...(paused && { requestedAt: null }), lookbackDays: state.settings.days, frequencyMinutes: state.settings.minutes,
+      scheduleEnabled: state.settings.scheduleEnabled ?? state.settings.minutes > 0 },
+    outstanding: paused ? [] : state.items.filter((item) => !item.closedAt && !pendingContextReply(item) && ["Must act", "Can contribute"].includes(item.overrides.disposition || item.disposition)),
+    contextReviews: paused ? [] : state.items.filter(pendingContextReply),
     guidance: state.guidance || [],
-    enrichment: enrichmentWork(state),
-    ready: state.queue.filter((action) => actionIsReady(action)).length,
+    sourceCoverage: state.sourceCoverage ?? null,
+    folders: state.folders ?? [],
+    folderInstructions: "File reviewed items in a matching folder by including its folderId on ingest. Keep folderId unspecified if the fit is unclear. A user's manual move takes precedence.",
+    itemTitleInstructions: "Title each item with its lasting subject, for example Lounge lighting replacement. Keep individual actions in recommendations, for example Follow up on compatible fittings. Keep the item title meaningful after any one action is dismissed, deferred, or done.",
+    taskInstructions: "Set availableAt on a task or draft recommendation when it should surface for action, and dueAt for a known deadline. Use ISO timestamps with an explicit offset. For example, when booking opens in the future, use the day booking opens. Keep an email draft within its reply recommendation and use taskLabel for a concise action. User-set dates take precedence.",
+    enrichment: paused ? [] : enrichmentWork(state),
+    ready: paused ? 0 : state.queue.filter((action) => actionIsReady(action)).length,
   })
 })
 
@@ -113,6 +275,80 @@ api.post("/items", (req, res) => {
   const { state, item } = addManual(req.inbox.get(), req.body || {})
   req.inbox.save(state, "Add manual item")
   res.status(201).json({ id: item.id })
+})
+
+api.post("/inbox/replies", async (req, res) => {
+  const inbox = req.inbox
+  const state = inbox.get()
+  const { orchestrator } = state
+  const connection = activeConnection(orchestrator)
+  const files = parseAttachments(req.body?.attachments)
+  const attachments = files.map(({ meta }) => meta)
+  const body = text(req.body?.body, 4000, "Message", attachments.length > 0)
+  const folderId = req.body?.folderId == null ? null : folderIdFor(state, req.body.folderId)
+  const id = agentSessionId("claude", req.body?.messageId)
+  requireValue(id, "Invalid message ID.")
+  const existing = state.inboxMessages?.find((entry) => entry.id === id)
+  if (existing) {
+    requireValue(existing.body === body && JSON.stringify(existing.attachments ?? []) === JSON.stringify(attachments), "This message ID was already used.")
+    return res.status(202).json({ id })
+  }
+  requireValue(!coordinatorRuns.has(inbox.info.id), "The coordinator is already working in this inbox.")
+  saveAttachments(store.folder, files)
+  const input = { id, date: now(), body, folderId, ...(attachments.length && { attachments }) }
+  const recorded = { ...state, inboxMessages: [...(state.inboxMessages ?? []), input] }
+  const fallback = { target: "", title: "", text: "", operation: "reply", reply: "Connect an orchestrator in Settings to act on this request." }
+  if (!connection || demoMode) {
+    const capture = body.match(/^(?:please\s+)?(?:add|create|capture)(?:\s+(?:an?\s+)?(?:task|item|note))?\s*[:–—]?\s+([\s\S]+)$/i)?.[1]?.trim()
+    const response = capture ? { ...fallback, operation: "add_task", title: Array.from(capture.split("\n")[0]).slice(0, 120).join(""), text: capture.slice(0, 3000), reply: "Added the task to your inbox." }
+      : fallback
+    inbox.save(applyInboxResult(recorded, id, response, state), "Record inbox message")
+    return res.status(202).json({ id })
+  }
+  const controller = new AbortController()
+  coordinatorRuns.set(inbox.info.id, { messageId: id, controller })
+  try {
+    inbox.save(recorded, "Record inbox message")
+    res.status(202).json({ id })
+    let next
+    try {
+      const turn = await runAgentTurn(orchestrator, inboxPrompt(recorded, body, folderId, otherInboxes(inbox.info.id), inbox.info.name), inboxSchema, controller.signal, files)
+      const latest = inbox.get()
+      const sessionId = agentSessionId(orchestrator.provider, turn.sessionId)
+      requireValue(!controller.signal.aborted && latest.orchestrator === orchestrator && activeConnection(orchestrator) === connection &&
+        sessionId && (!orchestrator.sessionId || orchestrator.sessionId === sessionId), "The coordinator changed while this ran. Try again.")
+      if (turn.response.operation === "add_task") {
+        captureTask(inbox, latest, turn.response, folderId, (state, location, reply) => ({
+          ...state,
+          ...(!orchestrator.sessionId && { orchestrator: { ...orchestrator, sessionId } }),
+          inboxMessages: state.inboxMessages.map((entry) => entry.id === id ? { ...entry, answer: reply, answerAt: now(),
+            itemId: location.id, itemInboxId: location.inboxId, itemFolderId: location.folderId } : entry),
+        }))
+        return
+      }
+      if (turn.response.operation === "move_item_to_inbox") {
+        const { target: itemId, text: destinationId } = turn.response
+        const folderId = turn.response.folderId || null
+        const item = getItem(latest, itemId)
+        requireValue(recorded.items.includes(item), "That item changed while I was working. Try again.")
+        const reply = `Moved “${item.title}” to ${destinationLabel(destinationId, folderId)}.`
+        const result = applyInboxResult(latest, id, { operation: "reply", reply }, recorded)
+        if (!orchestrator.sessionId) result.orchestrator = { ...orchestrator, sessionId }
+        result.inboxMessages = result.inboxMessages.map((entry) => entry.id === id ? { ...entry, itemId, itemInboxId: destinationId } : entry)
+        inboxes.transfer(inbox.info.id, result, itemId, destinationId, folderId)
+        return
+      }
+      next = applyInboxResult(latest, id, turn.response, recorded)
+      if (!orchestrator.sessionId) next.orchestrator = { ...orchestrator, sessionId }
+    } catch (error) {
+      next = applyInboxResult(inbox.get(), id, { ...fallback, reply: controller.signal.aborted ? "Agent work was paused. Your message is saved."
+        : error.status === 400 ? error.message : "I couldn’t finish this request. Check the coordinator in Settings and try again." }, recorded)
+    }
+    inbox.save(next, "Record inbox coordinator outcome")
+    for (const action of next.queue.filter((entry) => entry.delegation?.replyId === id && entry.status === "claimed")) {
+      startDelegation(inbox, action, orchestrator.provider)
+    }
+  } finally { coordinatorRuns.delete(inbox.info.id) }
 })
 
 api.post("/items/dismiss", (req, res) => {
@@ -130,19 +366,84 @@ api.post("/items/:id/enrich", (req, res) => {
   res.json(item)
 })
 
-api.post("/items/:id/replies", (req, res) => {
+api.post("/items/:id/replies", async (req, res) => {
   const state = req.inbox.get()
-  const next = addContextReply(state, getItem(state, req.params.id), req.body || {})
-  if (next !== state) {
-    if (!demoMode) next.scans = { ...state.scans, requestedAt: state.scans.requestedAt || now() }
-    req.inbox.save(next, "Record private item reply")
+  const item = getItem(state, req.params.id)
+  const orchestrator = state.orchestrator
+  const connection = activeConnection(orchestrator)
+  const files = parseAttachments(req.body?.attachments)
+  const attachments = files.map(({ meta }) => meta)
+  const recorded = addContextReply(state, item, { ...req.body, attachments }, { coordinator: Boolean(connection) })
+  if (recorded === state) return res.status(201).json({ id: item.id, coordinator: Boolean(connection), closed: Boolean(item.closedAt) })
+  if (connection) requireValue(!coordinatorRuns.has(req.inbox.info.id), "The coordinator is already working on a message in this inbox.")
+  saveAttachments(store.folder, files)
+  if (orchestrator && connection) {
+    const inboxId = req.inbox.info.id
+    const controller = new AbortController()
+    const sent = getItem(recorded, item.id)
+    const reply = sent.replies.at(-1)
+    coordinatorRuns.set(inboxId, { itemId: item.id, messageId: reply.id, controller })
+    try {
+      req.inbox.save(recorded, "Record message to coordinator")
+      if (req.query.async === "1") res.status(202).json({ id: item.id, coordinator: true })
+      const tasks = coordinatorTasks(sent, recorded.queue)
+      let latest
+      let next
+      try {
+        const turn = demoMode ? { response: demoCoordinator(reply.body) } : await runAgentTurn(orchestrator,
+          coordinatorPrompt(sent, tasks, reply.body, recorded.sourceCoverage, folderPaths(recorded.folders), otherInboxes(inboxId), req.inbox.info.name), coordinatorSchema, controller.signal, files)
+        latest = req.inbox.get()
+        requireValue(!controller.signal.aborted && getItem(latest, item.id) === sent && latest.orchestrator === orchestrator && activeConnection(orchestrator) === connection,
+          "The item or coordinator changed while this ran.")
+        const sessionId = demoMode ? null : agentSessionId(orchestrator.provider, turn.sessionId)
+        requireValue(demoMode || (sessionId && (!orchestrator.sessionId || orchestrator.sessionId === sessionId)), "The agent returned a different session.")
+        if (turn.response.operation === "create_task") {
+          captureTask(req.inbox, latest, turn.response, sent.folderId, (state, location, replyText) => ({
+            ...applyCoordinatorResult(state, sent, reply.id, tasks, { operation: "reply", reply: replyText }, location),
+            ...(sessionId && !orchestrator.sessionId && { orchestrator: { ...orchestrator, sessionId } }),
+          }))
+          if (!res.headersSent) res.status(201).json({ id: item.id, coordinator: true, closed: Boolean(item.closedAt) })
+          return
+        }
+        if (turn.response.operation === "move_item_to_inbox") {
+          const { target: destinationId, text } = turn.response
+          const folderId = text || null
+          const message = `Moved to ${destinationLabel(destinationId, folderId)}.`
+          const result = applyCoordinatorResult(latest, sent, reply.id, tasks, { operation: "reply", reply: message })
+          if (sessionId && !orchestrator.sessionId) result.orchestrator = { ...orchestrator, sessionId }
+          const location = inboxes.transfer(inboxId, result, item.id, destinationId, folderId)
+          if (!res.headersSent) return res.status(201).json({ id: item.id, coordinator: true, closed: Boolean(item.closedAt), location })
+          return
+        }
+        next = applyCoordinatorResult(latest, sent, reply.id, tasks, turn.response)
+        if (sessionId && !orchestrator.sessionId) next.orchestrator = { ...orchestrator, sessionId }
+      } catch (error) {
+        latest = req.inbox.get()
+        const current = getItem(latest, item.id)
+        const message = controller.signal.aborted ? "Agent work was paused. Your message is saved."
+          : error.status === 400 ? error.message + " Send another message to try again."
+          : "I couldn’t finish this request. Check the coordinator in Settings and try again."
+        next = applyCoordinatorResult(latest, current, reply.id, [], { operation: "reply", reply: message })
+      }
+      req.inbox.save(next, "Record coordinator outcome")
+      for (const action of next.queue.filter((entry) => entry.delegation?.replyId === reply.id && entry.status === "claimed")) {
+        startDelegation(req.inbox, action, orchestrator.provider)
+      }
+      if (!res.headersSent) return res.status(201).json({ id: item.id, coordinator: true, closed: Boolean(getItem(next, item.id).closedAt) })
+      return
+    } finally { coordinatorRuns.delete(inboxId) }
   }
-  res.status(201).json({ id: req.params.id })
+  if (!demoMode && !agentsPaused()) recorded.scans = recordReview(state.scans, "requested")
+  req.inbox.save(recorded, "Record private item reply")
+  res.status(201).json({ id: req.params.id, closed: Boolean(getItem(recorded, item.id).closedAt) })
 })
 
 api.patch("/items/:id", (req, res) => {
   const state = req.inbox.get()
-  const item = patchItem(getItem(state, req.params.id), req.body || {})
+  const current = getItem(state, req.params.id)
+  const moved = req.body?.folderId === undefined ? current : moveItem(state, current, req.body.folderId)
+  const patched = patchItem(moved, req.body || {}, { queue: state.queue })
+  const item = req.body?.taskStart === undefined ? patched : scheduleTask(patched, state.queue, req.body.taskStart, "you")
   const reason = item.closedBy === "dismissed" ? "Item was dismissed." : "Item was marked done."
   const queue = state.queue.map((action) => action.itemId === item.id && item.closedAt && ["approved", "ready", "scheduled"].includes(action.status)
     ? cancelAction(action, reason) : action)
@@ -150,10 +451,33 @@ api.patch("/items/:id", (req, res) => {
   res.json(item)
 })
 
+api.post("/items/:id/drafts/dismiss", (req, res) => {
+  const state = req.inbox.get()
+  const item = dismissDraft(getItem(state, req.params.id), state.queue, req.body ?? {})
+  req.inbox.save({ ...state, items: state.items.map((entry) => entry.id === item.id ? item : entry) }, "Dismiss proposed draft")
+  res.json(item)
+})
+
+api.post("/items/:id/tasks/dismiss", (req, res) => {
+  const state = req.inbox.get()
+  const next = dismissTask(state, getItem(state, req.params.id), req.body ?? {}, { note: req.body?.note })
+  req.inbox.save(next, "Dismiss item task")
+  res.json({ id: req.params.id })
+})
+
+api.post("/items/:id/tasks", (req, res) => {
+  const state = req.inbox.get()
+  const current = getItem(state, req.params.id)
+  const item = addItemTask(current, state.queue, req.body ?? {})
+  if (item !== current) req.inbox.save({ ...state, items: state.items.map((entry) => entry === current ? item : entry) }, "Add item task")
+  res.status(item === current ? 200 : 201).json(item)
+})
+
 api.post("/scan/request", (req, res) => {
+  requireValue(!agentsPaused(), "Resume agents before requesting a review.")
   if (demoMode) {
     const state = req.inbox.get()
-    req.inbox.save({ ...state, scans: { ...state.scans, requestedAt: null, finishedAt: now(), summary: "Fictional inbox reviewed. Demo data stayed local." } }, "Run demo review")
+    req.inbox.save({ ...state, scans: recordReview(state.scans, "finished", "Fictional inbox reviewed. Demo data stayed local.") }, "Run demo review")
   } else requestScan(req.inbox, req.inbox.get())
   res.json(status(req.inbox))
 })
@@ -163,19 +487,31 @@ api.post("/scan/finish", (req, res) => {
   const state = req.inbox.get()
   const summary = text(req.body?.summary, 3000, "Scan summary")
   const success = req.body?.success !== false
-  const scans = { ...state.scans, requestedAt: null, finishedAt: now(), summary, success }
-  if (success) scans.lastSuccess = scans.finishedAt
+  const scans = recordReview(state.scans, success ? "finished" : "failed", summary)
   req.inbox.save({ ...state, scans }, "Record scan outcome")
   res.json(scans)
 })
 
 api.patch("/settings", (req, res) => {
   const state = req.inbox.get()
-  const { days, minutes } = req.body || {}
+  const { days, minutes, scheduleEnabled } = req.body || {}
   requireValue(Number.isInteger(days) && days >= 1 && days <= 365, "Lookback must be 1–365 days.")
   requireValue(Number.isInteger(minutes) && minutes >= 0 && minutes <= 1440, "Schedule must be 0–1440 minutes.")
-  req.inbox.save({ ...state, settings: { days, minutes } }, "Update review schedule")
-  res.json({ days, minutes })
+  requireValue(scheduleEnabled == null || (typeof scheduleEnabled === "boolean" && (!scheduleEnabled || minutes > 0)), "Choose a frequency for scheduled reviews.")
+  const settings = { ...state.settings, days, minutes, scheduleEnabled: scheduleEnabled ?? minutes > 0 }
+  req.inbox.save({ ...state, settings }, "Update review schedule")
+  res.json(settings)
+})
+
+api.patch("/settings/sources", (req, res) => {
+  const input = req.body?.sourceCoverage
+  requireValue(input && typeof input === "object" && !Array.isArray(input), "Choose which sources to cover.")
+  const sourceCoverage = Object.fromEntries(Object.entries(input).map(([source, entry]) => {
+    requireValue(reviewSources.includes(source) && typeof entry?.enabled === "boolean", "Choose a supported source.")
+    return [source, { enabled: entry.enabled, advice: text(entry.advice, 4000, "Source advice", true) }]
+  }))
+  req.inbox.save({ ...req.inbox.get(), sourceCoverage }, "Save source coverage")
+  res.json(sourceCoverage)
 })
 
 function proposedAction(state, input) {
@@ -183,15 +519,46 @@ function proposedAction(state, input) {
   const action = makeAction(item, input)
   const pending = pendingRecommendations(item, state.queue).find((entry) => entry.id === actionRecommendationId(action))
   requireValue(pending && pending.retryActionId === input.retryActionId, "Review the latest proposal or failed attempt before acting on it.")
-  return { item, action }
+  return { item, action, pending }
+}
+
+function startDelegation(inbox, action, provider) {
+  if (delegatedRuns.has(action.id)) return
+  const controller = new AbortController()
+  delegatedRuns.set(action.id, controller)
+  const update = (change) => {
+    const state = inbox.get()
+    const queue = state.queue.map((entry) => entry.id === action.id && entry.status === "claimed" ? change(entry) : entry)
+    inbox.save({ ...state, queue }, "Update coop delegation")
+  }
+  void delegateAction({ action, provider, projects, codexReady: () => Boolean(activeConnection({ provider: "chatgpt" })),
+    signal: controller.signal, update, demo: demoMode }).catch((error) => console.error("Could not record coop delegation:", error.message))
+    .finally(() => delegatedRuns.delete(action.id))
+}
+
+for (const { id } of inboxes.list()) {
+  const inbox = inboxes.get(id)
+  const state = inbox.get()
+  if (state.queue.some((action) => action.delegation && action.status === "claimed")) {
+    const queue = state.queue.map((action) => !action.delegation || action.status !== "claimed" ? action : {
+      ...action, status: "needs-review", result: "Coop restarted before it could record the final result. Check the linked thread if one was opened.",
+      finishedAt: now(), delegation: { ...action.delegation, retryable: !action.delegation.threadId && !action.delegation.turnId },
+    })
+    inbox.save({ ...state, queue }, "Recover interrupted delegations")
+  }
 }
 
 api.post("/queue", (req, res) => {
   const state = req.inbox.get()
-  const { item, action } = proposedAction(state, req.body)
+  const { item, action, pending } = proposedAction(state, req.body)
+  requireValue(!requiresHuman(pending), "This task needs a human. Mark it done when it’s finished.")
+  requireValue(!isUpcomingTask(pending), "This task is still upcoming. Change its start date first.")
+  const shouldDelegate = !demoMode && action.kind === "task" && activeConnection(state.orchestrator)
+  if (shouldDelegate) Object.assign(action, { status: "claimed", delegation: { events: [] } })
   const label = action.schedule ? "Follow-up scheduled" : action.kind === "reply" ? "Reply approved and queued" : "Agent task approved and queued"
   event(item, label + (action.title ? ": " + action.title : ""))
   req.inbox.save({ ...state, queue: [...state.queue, action], items: state.items.map((entry) => entry.id === item.id ? item : entry) }, action.schedule ? "Schedule follow-up" : "Approve action")
+  if (shouldDelegate) startDelegation(req.inbox, action, state.orchestrator.provider)
   res.status(201).json(action)
 })
 
@@ -218,11 +585,33 @@ api.post("/queue/:id/manual", (req, res) => {
   res.json(recordManualCompletion(req.inbox, state, item, action))
 })
 
-api.post("/queue/run", (req, res) => {
+api.post("/queue/:id/review", (req, res) => {
   const state = req.inbox.get()
+  const action = state.queue.find((entry) => entry.id === req.params.id)
+  requireValue(action, "Unknown action.")
+  const next = resolveDelegationReview(state, getItem(state, action.itemId), action.id, req.body?.status)
+  if (next !== state) req.inbox.save(next, "Close delegated run review")
+  res.json(next.queue.find((entry) => entry.id === action.id).delegation.review)
+})
+
+api.patch("/queue/:id/outcome", (req, res) => {
+  const state = req.inbox.get()
+  const action = state.queue.find((entry) => entry.id === req.params.id)
+  requireValue(action?.kind === "task" && action.status === "done" && action.completedBy === "user", "Choose a completed task.")
+  const outcomeLabel = text(req.body?.label, 120, "Outcome label")
+  const updated = { ...action, outcomeLabel }
+  if (action.outcomeLabel !== outcomeLabel) req.inbox.save({ ...state, queue: state.queue.map((entry) => entry === action ? updated : entry) }, "Update task outcome label")
+  res.json(updated)
+})
+
+api.post("/queue/run", (req, res) => {
+  requireValue(!agentsPaused(), "Resume agents before running the queue.")
+  const state = req.inbox.get()
+  const itemId = req.body?.itemId
+  if (itemId != null) getItem(state, itemId)
   const items = state.items.map((item) => ({ ...item }))
   const queue = state.queue.map((action) => {
-    if (action.status !== "approved") return action
+    if (action.status !== "approved" || requiresHuman(action) || (itemId != null && action.itemId !== itemId)) return action
     const item = items.find((entry) => entry.id === action.itemId)
     if (!demoMode) {
       event(item, "Approved action released to agents")
@@ -239,8 +628,9 @@ api.post("/queue/run", (req, res) => {
 
 function claimAction(req, res, kinds) {
   requireValue(!demoMode, "Use a regular instance to claim work.")
+  if (agentsPaused()) return res.json(null)
   const state = req.inbox.get()
-  const action = state.queue.find((entry) => (!kinds || kinds.includes(entry.kind)) && actionIsReady(entry))
+  const action = state.queue.find((entry) => (!kinds || kinds.includes(entry.kind)) && !requiresHuman(entry) && actionIsReady(entry))
   if (!action) return res.json(null)
   const item = { ...getItem(state, action.itemId) }
   const claimed = { ...action, status: "claimed", claimedAt: now(), ...(action.schedule ? { claimId: randomUUID() } : {}) }
@@ -255,7 +645,7 @@ api.post("/queue/claim-check", (req, res) => claimAction(req, res, ["task", "fol
 api.post("/queue/:id/result", (req, res) => {
   const state = req.inbox.get()
   const action = state.queue.find((entry) => entry.id === req.params.id)
-  requireValue(action?.status === "claimed", "Claim the action before recording a result.")
+  requireValue(action?.status === "claimed" && (!action.delegation || action.delegation.route === "queue"), "Claim the action before recording a result.")
   requireValue(!action.schedule || req.body?.claimId === action.claimId, "Report the result for the current scheduled check.")
   const outcome = req.body?.status
   requireValue(["done", "needs-review", "skipped"].includes(outcome), "Unknown action outcome.")
@@ -308,9 +698,9 @@ function tick() {
       const previous = inbox.get()
       const state = expireSchedules(previous)
       if (state !== previous) inbox.save(state, "Advance scheduled follow-ups")
-      if (demoMode || !state.settings.minutes || state.scans.requestedAt) continue
+      if (demoMode || agentsPaused() || !state.settings.minutes || state.settings.scheduleEnabled === false || state.scans.requestedAt) continue
       const last = Date.parse(state.scans.finishedAt || inbox.createdAt || startedAt)
-      if (Date.now() - last >= state.settings.minutes * 60_000) requestScan(inbox, state)
+      if (Date.now() - last >= state.settings.minutes * 60_000) requestScan(inbox, state, "scheduled")
     } catch (error) {
       console.error(error.message)
     }

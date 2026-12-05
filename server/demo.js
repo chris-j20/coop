@@ -85,9 +85,9 @@ export function demo() {
     },
     {
       id: "demo:visit", title: "Prepare for studio visit", source: "calendar", person: "North Studio", theme: "Personal",
-      disposition: "Must act", priority: "normal", due: timestamp(24), summary: "Bring photo ID and complete the visitor form before the 9 am visit.",
+      disposition: "Must act", priority: "normal", appointmentAt: timestamp(24), summary: "Bring photo ID and complete the visitor form before the visit.",
       messages: [message("gmail-visit", "gmail", "North Studio", "Please bring photo ID and complete the visitor form before arrival.", -10)],
-      findings: [{ source: "calendar", text: "Studio visit is booked for tomorrow at 9 am.", url: example("studio", "calendar") }],
+      findings: [{ source: "calendar", text: "Studio visit is booked for tomorrow.", url: example("studio", "calendar") }],
       subtasks: [{ id: "photo-id", title: "Pack photo ID" }, { id: "visitor-form", title: "Complete the visitor form" }],
       proposal: "Prepare a packing and departure checklist for the studio visit.",
     },
