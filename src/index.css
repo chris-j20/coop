@@ -203,6 +203,7 @@
 .source-link.compact:hover { background: var(--count-fill); }
 .source-icon { display: inline-grid; place-items: center; width: 1rem; height: 1rem; flex: 0 0 auto; color: var(--muted-foreground); }
 .source-icon svg, .source-icon img { width: 100%; height: 100%; object-fit: contain; }
+:root:not(.dark) .source-x img { filter: brightness(0); }
 .source-agent { color: var(--positive); }
 
 .pane-splitter { flex-shrink: 0; }
@@ -387,13 +388,13 @@
 .reply-receipt { display: flex; align-items: baseline; gap: 0.35rem; color: var(--muted-foreground); font-size: 0.75rem; overflow-wrap: anywhere; }
 .reply-receipt > svg { align-self: flex-start; flex: none; width: 0.9rem; height: 0.9rem; margin-block-start: 0.12rem; color: var(--positive); }
 .run-follow-up-dismissed > svg { color: var(--muted-foreground); }
-.context-form { padding: 0.55rem var(--inset) calc(0.85rem + var(--safe-bottom)); }
+.context-form { grid-template-columns: minmax(0, 1fr); padding: 0.55rem var(--inset) calc(0.85rem + var(--safe-bottom)); }
 .context-form [data-slot="input-group"] { position: relative; flex-direction: column; align-items: stretch; border-radius: calc(1.25rem + 1px); pointer-events: auto; background: var(--composer); box-shadow: 0 3px 12px #161b3026; }
 .context-form [data-slot="input-group"]:not(:focus-within) { border-color: var(--input); }
 .context-compose-row { display: flex; align-items: end; gap: 0.25rem; }
 .context-attach { color: var(--muted-foreground); }
 .context-editor { position: relative; flex: 1 1 auto; min-width: 0; }
-.context-form .context-input { display: block; max-height: 23dvh; overflow-y: auto; }
+.context-form .context-input { display: block; max-height: 23dvh; overflow-y: auto; overflow-wrap: anywhere; }
 .context-editor[data-has-draft="true"]:not(:focus-within) .context-input { height: 1.75rem; overflow: hidden; color: transparent; }
 .context-draft-preview { display: none; position: absolute; inset: 0.125rem 0.625rem auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
 .context-editor:not(:focus-within) .context-draft-preview { display: block; }

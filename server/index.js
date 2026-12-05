@@ -11,6 +11,7 @@ import { parseAttachments, saveAttachments, serveAttachment } from "./attachment
 import { createTailnetRelease } from "./tailnet-release.js"
 import { openInboxes, saveFolder } from "./inboxes.js"
 import { claimSource, expireSourceClaim, finishSource, sourceReviewActive, sourceStatus } from "./source-sync.js"
+import { createSourceIdentityLookup } from "./source-identity.js"
 import { pollReviewBridge } from "./review-bridge.js"
 import { browserTaskActive, claimBrowserTask, expireBrowserTasks, finishBrowserTask, pendingBrowserTask } from "./browser-tasks.js"
 import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
@@ -37,6 +38,7 @@ const server = createServer(app)
 const api = express.Router()
 const coordinatorRuns = new Map()
 const delegatedRuns = new Map()
+const sourceIdentity = createSourceIdentityLookup()
 const localProjects = () => demoMode ? new Map() : loadProjects(directory, root)
 app.disable("x-powered-by")
 
@@ -101,6 +103,7 @@ api.post("/inboxes/:id/restore", (req, res) => {
   res.json(inboxDirectory().find((entry) => entry.id === id))
 })
 api.get("/attachments/:id", (req, res, next) => serveAttachment(store.folder, req, res, next))
+api.get("/source-identity", async (req, res) => res.json(await sourceIdentity(req.query.origin)))
 api.use((req, res, next) => {
   const inbox = inboxes.get(req.get("X-Coop-Inbox"))
   if (!inbox) return res.status(404).json({ error: "Unknown inbox. Check its ID and try again." })

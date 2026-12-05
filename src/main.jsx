@@ -3,7 +3,7 @@ import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import Markdown from "react-markdown"
 import { useDefaultLayout } from "react-resizable-panels"
-import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, ListFilter, ListTodo, LoaderCircle, PersonStanding, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
+import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, Link, ListFilter, ListTodo, LoaderCircle, PersonStanding, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -11,22 +11,24 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input } from "@/components/ui/input"
 import { InputGroup, InputGroupButton, InputGroupTextarea } from "@/components/ui/input-group"
 import codexAppIcon from "@/assets/codex-app.png"
+import xLogo from "@/assets/x-logo.svg"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { AgentSettings } from "@/components/agent-settings"
-import { awaitsDeployment, delegationReviewReason, hasItemActions, isActiveAction, isUpcomingTask, itemDeadline, itemThemes, legacyHandoffFailure, manualUnreadPrefix, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
+import { awaitsDeployment, delegationReviewReason, hasItemActions, isActiveAction, isUpcomingTask, itemDeadline, itemRecommendations, itemThemes, legacyHandoffFailure, manualUnreadPrefix, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { capturedBrief, conversationEntries, groupReplyEffects, groupTaskChanges, groupTimelineTimes, reviewHistory, taskActivityParts } from "../shared/conversation.js"
 import { folderPaths, folderSubtreeIds, folderTree } from "../shared/folders.js"
 import { attachmentImages, attachmentLimits, maxAttachmentBytes, maxAttachments, maxMessageAttachmentBytes } from "../shared/attachments.js"
 import { allInboxesId, inboxPath, itemPath, readRoute } from "../shared/routes.js"
+import { taskSource } from "./task-source.js"
 import "@fontsource-variable/geist"
 import "./index.css"
 
 const stages = [["Inbox", Inbox], ["Queue", Bot], ["Completed", SquareCheck], ["Activity", Activity]]
-const names = { gmail: "Gmail", outlook: "Outlook", slack: "Slack", linear: "Linear", figma: "Figma", notion: "Notion", calendar: "Calendar", agent: "Agent" }
-const favicons = { gmail: "gmail.ico", outlook: "outlook.ico", slack: "slack.png", linear: "linear.ico", figma: "figma.png", notion: "notion.ico", calendar: "calendar.ico" }
+const names = { gmail: "Gmail", outlook: "Outlook", slack: "Slack", linear: "Linear", figma: "Figma", notion: "Notion", calendar: "Calendar", firebase: "Firebase", x: "𝕏", agent: "Agent" }
+const favicons = { gmail: "gmail.ico", outlook: "outlook.ico", slack: "slack.png", linear: "linear.ico", figma: "figma.png", notion: "notion.ico", calendar: "calendar.ico", firebase: "firebase.png" }
 const priorityLabels = { urgent: "Escalated", today: "Due today", normal: "Normal", low: "Low" }
 const actionStatuses = {
   approved: ["Approved", "indigo"], ready: ["Ready for agent", "indigo"], scheduled: ["Scheduled", "indigo"], claimed: ["In progress", "indigo"],
@@ -115,23 +117,50 @@ function scheduleLabel(schedule) {
   return "Daily at " + time + " through " + end + " · " + schedule.timeZone
 }
 
-function SourceIcon({ source }) {
-  const favicon = favicons[source]
-  const Symbol = source === "agent" ? Sparkles : Circle
+const sourceIdentityCache = new Map()
+
+function useSourceReference(reference) {
+  const origin = reference?.source === "website" ? new URL(reference.url).origin : null
+  const [resolved, setResolved] = useState(null)
+  useEffect(() => {
+    if (!origin) return
+    if (!sourceIdentityCache.has(origin)) {
+      if (sourceIdentityCache.size >= 256) sourceIdentityCache.delete(sourceIdentityCache.keys().next().value)
+      sourceIdentityCache.set(origin, api("source-identity?origin=" + encodeURIComponent(origin)).catch(() => null))
+    }
+    let active = true
+    sourceIdentityCache.get(origin).then((identity) => {
+      if (active && identity) setResolved({ origin, identity })
+    })
+    return () => { active = false }
+  }, [origin])
+  if (!origin || resolved?.origin !== origin) return reference
+  return { ...reference, name: resolved.identity.name || reference.name, image: resolved.identity.image }
+}
+
+function SourceIcon({ source, image }) {
+  const [broken, setBroken] = useState(null)
+  const favicon = image ?? (source === "x" ? xLogo : favicons[source] && "/source-icons/" + favicons[source])
+  const Symbol = source === "agent" ? Sparkles : source === "website" ? Link : Circle
   return <span className={"source-icon source-" + source} aria-hidden="true">
-    {favicon ? <img src={"/source-icons/" + favicon} alt="" width={16} height={16} /> : <Symbol size={15} />}
+    {favicon && favicon !== broken ? <img src={favicon} alt="" width={16} height={16} onError={() => setBroken(favicon)} /> : <Symbol size={15} />}
   </span>
 }
 
-function SourceLink({ source, url, contact, compact = false }) {
-  const name = names[source]
+function SourceLink({ source, url, contact, compact = false, reference }) {
+  const name = reference?.name ?? names[source]
   const sourceLabel = name || "Source"
-  const linkLabel = `Open in ${sourceLabel}`
+  if (reference) {
+    source = reference.source
+    url = reference.url
+    contact = null
+  }
+  const linkLabel = `${reference ? "View" : "Open"} in ${sourceLabel}`
   const label = contact || (url ? linkLabel : name)
   if (!url && compact) return <span className="source-unlinked" role="img" aria-label={sourceLabel} title={sourceLabel}><SourceIcon source={source} /></span>
   if (!label) return null
   const content = <>
-    {(name || url) && <SourceIcon source={source} />}
+    {(name || url) && <SourceIcon source={source} image={reference?.image} />}
     {!compact && <><span>{label}</span>{url && <ArrowUpRight size={13} aria-hidden="true" />}</>}
   </>
   if (!url) return <span className="detail-source">{content}</span>
@@ -169,6 +198,11 @@ function visibleItem(item, state, inbox) {
   values.themeLabels = itemThemes(item)
   values.sourceIds = [...new Set([item.source, ...item.messages.map((message) => message.source), ...item.findings.map((finding) => finding.source)])]
   const itemActions = state.queue.filter((entry) => entry.itemId === item.id)
+  if (item.source === "manual") {
+    const tasks = [...itemActions, ...itemRecommendations(item)].filter((entry) => entry.kind === "task")
+    if (tasks.length) values.sourceReference = taskSource(item.openingRequest?.body, tasks.map(({ body }) => body).join("\n"), item.summary)
+    if (values.sourceReference) values.sourceIds.push(values.sourceReference.source)
+  }
   values.sourceUrl = item.url || [...item.messages].reverse().find((message) => message.source === item.source && message.url)?.url
   values.appointmentAt ??= item.messages.find((message) => message.source === "calendar" && Date.parse(message.date) > at)?.date
   values.pending = item.closedAt ? [] : pendingRecommendations(item, state.queue, at)
@@ -289,12 +323,13 @@ function ItemLink({ inboxId, itemId, onOpen, ...props }) {
 }
 
 function Row({ item, queue, selected, current, onSelect, queueAction, reviewReply, departure, showInbox, showColor, showDone, currentFolder }) {
+  const sourceReference = useSourceReference(item.sourceReference)
   const completed = departure ? departure === "Completed" || departure === "Done manually" : showDone
   const label = reviewReply ? ["Reply awaiting review", "indigo"]
     : queueAction ? (queueAction.completedBy === "user" ? manualStatus : actionStatuses[queueAction.status]) : workLabel(item, queue)
   const title = queueAction?.title || item.title
   const context = queueAction ? [queueAction.title ? item.title : "", queueAction.recipient || (queueAction.nextRunAt ? "Next " + dateLabel(queueAction.nextRunAt) : "")].filter(Boolean)
-    : reviewReply ? [reviewReply.body.slice(0, 160)] : [item.upcomingAt && (item.upcomingAt === item.appointmentAt ? dateLabel(item.upcomingAt) : taskDate.format(new Date(item.upcomingAt))), item.person || names[item.source]].filter(Boolean)
+    : reviewReply ? [reviewReply.body.slice(0, 160)] : [item.upcomingAt && (item.upcomingAt === item.appointmentAt ? dateLabel(item.upcomingAt) : taskDate.format(new Date(item.upcomingAt))), sourceReference?.name || item.person || names[item.source]].filter(Boolean)
   const location = item.folder && item.folder.id !== currentFolder ? <FolderName folder={item.folder} inbox={item.inbox} />
     : showInbox && !item.folderId ? <span className="folder-name"><InboxPickerMark inbox={item.inbox} /><span>{item.inbox.name}</span></span> : null
   const color = item.folder?.color ?? (showColor ? item.inbox.color : undefined)
@@ -310,7 +345,7 @@ function Row({ item, queue, selected, current, onSelect, queueAction, reviewRepl
   </span>
   return <div className={"item-row" + (color ? " inbox-row" : "") + (departure ? " departed-row" : "") + (selected ? " selected" : "")}
     style={color ? { "--inbox-color": color } : undefined} title={showInbox ? item.inbox.name : undefined}>
-    <SourceLink source={item.source} url={item.sourceUrl} compact />
+    <SourceLink source={item.source} url={item.sourceUrl} reference={sourceReference} compact />
     <ItemLink inboxId={item.inbox.id} itemId={item.id} className="row-select" onOpen={onSelect} aria-current={current ? "page" : undefined}>
       {showInbox && item.folderId && <span className="sr-only">{item.inbox.name} inbox</span>}
       {text}
@@ -542,8 +577,10 @@ function ChatLog({ entries, thinking }) {
 }
 
 function RunTaskDescription({ body }) {
+  const reference = useSourceReference(taskSource(body))
   return body && <details className="run-task-description" open>
     <summary>Task description</summary>
+    {reference && <SourceLink reference={reference} />}
     <MarkdownText>{body}</MarkdownText>
   </details>
 }
@@ -1756,6 +1793,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
 }
 
 function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBack, updateItem, onMove, onMarkUnread, approve, cancel, completeManual, completeQueued, notify, onReply, outbox, sending, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
+  const sourceReference = useSourceReference(item.sourceReference)
   const actions = state.queue.filter((entry) => entry.itemId === item.id)
   const recommendations = action || item.closedAt ? [] : item.pending
   const events = conversationEntries(item, actions, recommendations)
@@ -1788,7 +1826,7 @@ function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBac
         <h2 tabIndex={-1}>{item.title}</h2>
         <div className="detail-context">
           {folder ? <FolderName folder={folder} inbox={item.inbox} /> : <InboxName inbox={item.inbox} showIcon />}
-          <SourceLink url={item.sourceUrl} source={item.source} contact={item.recipient || (item.sourceUrl && person)} />
+          <SourceLink url={item.sourceUrl} source={item.source} reference={sourceReference} contact={item.recipient || (item.sourceUrl && person)} />
         </div>
         {item.themeLabels.length > 0 && <p className="detail-tags"><Tags size={14} aria-hidden="true" /><span>{item.themeLabels.join(", ")}</span></p>}
       </div>
