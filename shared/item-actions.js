@@ -4,17 +4,25 @@ const activeStatuses = new Set(["approved", "ready", "scheduled", "claimed"])
 const finishedStatuses = new Set(["done", "expired", "skipped", "needs-review"])
 
 export const isActiveAction = (action) => activeStatuses.has(action.status)
-export const needsDelegationReview = (action) => action?.kind === "task" && action.status === "needs-review" && Boolean(action.delegation && !action.delegation.retryable && !action.delegation.review)
+export const awaitsDeployment = (action) => ["awaiting-deploy", "awaiting-backend-deploy"].includes(action?.delegation?.release?.status)
+export const needsDeployment = (action) => action?.kind === "task" && awaitsDeployment(action) &&
+  (action.status === "needs-review" || action.delegation.release.deploying) && !action.delegation.review && !action.delegation.release.resolution
+export const needsDelegationReview = (action) => action?.kind === "task" && action.status === "needs-review" &&
+  Boolean(action.delegation && !action.delegation.retryable && !action.delegation.review && !awaitsDeployment(action))
+
+export const legacyHandoffFailure = (action) => action.delegation?.route === "subagent" &&
+  action.result === "Codex did not confirm a subagent handoff."
 
 export function delegationReviewReason(action) {
-  if (action.result && action.result !== "Codex finished its turn. Review the result below.") return action.result
+  const legacy = legacyHandoffFailure(action)
+  if (action.result && !legacy && action.result !== "Codex finished its turn. Review the result below.") return action.result
   const message = action.delegation.events?.findLast(({ type }) => type === "message")?.text
   const heading = /^\s*(?:\*\*)?(?:review needed|remaining checks?|still to verify)\s*(?::\s*(?:\*\*)?|\*\*\s*:)\s*(.*)/im
   const named = message?.match(heading)?.[1]?.trim()
-  if (named) return named.slice(0, 800)
   const verification = message?.trim().split(/\n\s*\n/).findLast((paragraph) => /\b(?:remains? (?:for|to)|still (?:need|needs|to)|could not verify|not (?:tested|verified))\b/i.test(paragraph))
-  if (verification) return verification.slice(0, 800)
-  return "Review the changes and verification in the run chat."
+  const reason = named || verification || "Review the output and verification in the chat."
+  const lostFiles = legacy && !action.delegation.artifacts?.length && message?.includes("/coop-subagent-")
+  return lostFiles ? `This run used temporary file links. A new run can attach the files privately.\n\n${reason.slice(0, 650)}` : reason.slice(0, 800)
 }
 export const isUpcomingTask = (task, at = Date.now()) => Date.parse(task.availableAt) > at
 export const actionRecommendationId = (action) => action.recommendationId || action.kind

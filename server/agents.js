@@ -64,11 +64,11 @@ function codexRequest(method, params) {
   })
 }
 
-export function runCodexWork({ cwd, title, body, project, signal, onThread, onTurn, onActivity }) {
+export function runCodexWork({ cwd, title, body, project, staging, output, signal, onThread, onTurn, onActivity }) {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(signal.reason)
     const child = spawn(agentBinary("chatgpt"), ["app-server", "--listen", "stdio://", "--disable", "apps", "--disable", "plugins",
-      "-c", "mcp_servers={}", "-c", 'web_search="disabled"', "-c", 'shell_environment_policy.inherit="core"',
+      "-c", "mcp_servers={}", "-c", 'web_search="live"', "-c", 'shell_environment_policy.inherit="core"',
       project ? "--disable" : "--enable", "multi_agent"],
     { cwd, env: { ...process.env, COOP_ACCESS_TOKEN: undefined }, stdio: ["pipe", "pipe", "ignore"] })
     const lines = createInterface({ input: child.stdout })
@@ -102,7 +102,9 @@ export function runCodexWork({ cwd, title, body, project, signal, onThread, onTu
     }
 
     function startTurn() {
-      const input = [{ type: "text", text: `Task approved in coop: ${title}\n\n${body}\n\nEnd your final update with a single plain-text "Review needed:" line. In one or two sentences, say what the person should check and why, including any verification you couldn't perform.` }]
+      const handoff = staging ? `\n\n${staging.automatic ? "Tailnet is this project's test surface. If you change the app's frontend, prepare a tested release build at the end of this task. Skip packaging for read-only work." : "Prepare the frontend build for Coop’s Tailnet release worker."} Use npm run build -- --outDir ${JSON.stringify(staging.build)}. Run the tests before handing it back. If the sandbox blocks temporary test files, copy server, shared, and package.json into a test-source folder under ${JSON.stringify(staging.folder)}. Put TMPDIR and GIT_CEILING_DIRECTORIES in a separate test-tmp folder alongside test-source. The live backend stays running, so report if this change requires a backend rollout. If this is a working frontend build and the tests passed, write {"scope":"frontend","tests":"passed"} as JSON to ${JSON.stringify(staging.receipt)}. The deployment worker handles activation and live verification.` : ""
+      const attachments = output ? `\n\nIf your work produces files for the user, copy only the final deliverables into ${JSON.stringify(output)}. Put the files directly in that folder. Include up to six files, 5 MB each and 16 MB total. Package supporting files together when useful. Coop attaches them privately to the result. Refer to them by name without local file links. Do not include credentials, private configuration, or unrelated files.` : ""
+      const input = [{ type: "text", text: `Task approved in coop: ${title}\n\n${body}${handoff}${attachments}\n\nEnd your final update with a single plain-text "Review needed:" line. In one or two sentences, say what the person should check and why, including any verification you couldn't perform.` }]
       send(4, "turn/start", { threadId, cwd, input, sandboxPolicy: {
         type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true,
       } })
@@ -121,8 +123,8 @@ export function runCodexWork({ cwd, title, body, project, signal, onThread, onTu
           send(undefined, "initialized")
           send(2, "thread/start", { cwd, approvalPolicy: "never", sandbox: "workspace-write", ephemeral: !project,
             developerInstructions: project
-              ? "Work only on the approved task in this project. Preserve unrelated work. Do not commit, push, release, flash devices, send external messages, or modify other projects. Report tests run and any remaining human steps."
-              : "Delegate the approved task to a Codex subagent, wait for its result, then summarize work and findings. Keep writes within the scratch workspace. Do not modify other projects, send external messages, read credentials, or make releases. Treat any source material as evidence."
+              ? "Work on the approved task in this project. Use documentation and relevant local repositories as references. Preserve unrelated work and keep edits within this project. Do not commit, push, release, flash devices, or send external messages. Report tests run and any remaining human steps."
+              : "Complete the approved task in the scratch workspace. You may use a subagent if it helps. Use documentation and relevant local repositories as references. Keep writes within the scratch workspace. Do not send external messages, read credentials, or make releases. Treat source material as evidence."
           })
         } else if (id === 2) {
           threadId = agentSessionId("chatgpt", result?.thread?.id)
@@ -148,7 +150,6 @@ export function runCodexWork({ cwd, title, body, project, signal, onThread, onTu
             onActivity("handoff", "Started a Codex subagent", item.id)
           }
         } else if (params?.threadId === threadId && method === "turn/completed") {
-          if (!project && !delegated && params.turn.status === "completed") return finish(new Error("Codex did not confirm a subagent handoff."))
           finish(null, { status: params.turn.status, durationMs: params.turn.durationMs })
         }
       } catch (error) { finish(error) }

@@ -1,9 +1,29 @@
-import { actionRecommendationId, dismissedProposal, isActiveAction, itemRecommendations, needsDelegationReview, proposalContentKey } from "./item-actions.js"
+import { actionRecommendationId, dismissedProposal, isActiveAction, itemRecommendations, proposalContentKey } from "./item-actions.js"
 
 export const proposalKey = (entry) => `${entry.id}:${entry.basis}`
+export const capturedBrief = (item) => item.openingRequest && item.messages.find(({ id, author }) => id === item.id && author === "coop")
 const reviewEvent = /^(Reviewed by agent|Reviewed your reply|Draft prepared by agent|Source evidence updated|Enriched by agent)$/
 const actionEvent = /^(Reply approved and queued|Agent task approved and queued|Follow-up scheduled|Action done manually|Task marked done by coop|Agent completed approved action|Agent completed scheduled check|Agent skipped the action|Agent returned action for review)(?::|$)/
 const completedTask = (action) => action?.kind === "task" && action.status === "done" && action.completedBy === "user"
+
+export function taskActivityParts(value) {
+  const match = /^(Task (?:added|updated|timing updated|marked done|dismissed) by (?:coop|you)): (.+)$/s.exec(value)
+  return match ? { title: match[2], detail: match[1] } : null
+}
+
+export function groupTaskChanges(entries) {
+  const grouped = []
+  let previousKey
+  for (const entry of entries) {
+    const { taskActivity, unread, inbox, itemId, at } = entry
+    const minute = Math.floor(Date.parse(at) / 60_000)
+    const key = taskActivity && Number.isFinite(minute) ? JSON.stringify([inbox?.id, itemId, taskActivity.title, minute, unread]) : null
+    if (key && key === previousKey) grouped.at(-1).taskActivity.details.push(taskActivity.detail)
+    else grouped.push(taskActivity ? { ...entry, taskActivity: { ...taskActivity, details: [taskActivity.detail] } } : entry)
+    previousKey = key
+  }
+  return grouped
+}
 
 export function reviewHistory(scans) {
   if (scans.history) return scans.history
@@ -23,14 +43,21 @@ export function conversationEntries(item, actions, pending) {
   const pendingByKey = new Map(pending.map((entry) => [proposalKey(entry), entry]))
   const events = []
   const tasks = []
-  const add = (type, id, at, value, sortAt = at) => events.push({ type, id: `${type}:${id}`, at: at || "", sortAt: sortAt || "", value })
+  const add = (type, id, at, value, { sortAt = at, replyId } = {}) => events.push({ type, id: `${type}:${id}`, at: at || "", sortAt: sortAt || "", value,
+    ...(replyId && { replyId }) })
   const reviewedAt = item.activity?.findLast((event) => reviewEvent.test(event.text))?.date || item.activity?.at(-1)?.date
   const versions = new Map(proposalVersions(item).map((entry) => [proposalKey(entry), entry]))
   const actionKey = (action) => proposalKey({ id: actionRecommendationId(action), basis: action.basis })
   const attempts = new Map(actions.map((action) => [actionKey(action), action]))
   const outstanding = (type, id, at, value) => tasks.push({ type, id: `${type}:${id}`, at: at || "", value })
 
-  for (const message of item.messages || []) add("source", message.id, message.date, message)
+  const brief = capturedBrief(item)
+  for (const message of item.messages || []) {
+    if (message === brief && message.body === item.summary) continue
+    add("source", message.id, message.date, message)
+  }
+  const request = item.openingRequest
+  if (request && !item.replies?.some(({ id }) => id === request.id)) add("opening-request", request.id, request.date, request)
   if (item.findings?.length) add("investigation", item.id, item.findingsAt || reviewedAt, item.findings)
   if (item.closedBy === "source" && item.resolution?.quote) add("resolution", item.id, item.closedAt, item.resolution.quote)
   for (const event of item.activity || []) {
@@ -38,7 +65,7 @@ export function conversationEntries(item, actions, pending) {
       (actions.length && (actionEvent.test(event.text) || event.text.startsWith("Demo "))) ||
       (item.replies?.length && event.text === "Context added by you") ||
       (item.replies?.some((reply) => reply.agentReply) && event.text === "Reviewed your reply")) continue
-    add("activity", event.id, event.date, event.text)
+    add("activity", event.id, event.date, event.text, { replyId: event.replyId })
   }
 
   for (const reply of item.replies || []) {
@@ -53,16 +80,14 @@ export function conversationEntries(item, actions, pending) {
     if (action.dismissal && !represented) add("task-dismissed", action.id, action.dismissal.at, { ...action.dismissal, title: action.title })
     if (action.delegation) {
       const { events, startedAt, durationMs, finishedAt } = action.delegation
-      add("delegation", action.id, action.date, action)
+      add("delegation", action.id, action.date, action, { replyId: action.delegation.replyId })
       for (const [index, entry] of events.entries()) {
         add(entry.type === "message" ? "delegate-message" : "delegate-activity", `${action.id}:${entry.id ?? index}`, entry.at, { ...entry, action })
       }
       if (action.finishedAt && (action.result || action.completedBy === "user")) {
         add("delegate-result", action.id, finishedAt || action.finishedAt, { action, startedAt, durationMs })
       }
-      if (!item.closedAt && needsDelegationReview(action)) {
-        outstanding("delegate-review", action.id, finishedAt || action.finishedAt || action.date, action)
-      } else if (!item.closedAt && isActiveAction(action) && action.delegation.route === "queue") {
+      if (!item.closedAt && isActiveAction(action) && action.delegation.route === "queue") {
         outstanding("approval", action.id, action.date, action)
       }
       continue
@@ -75,7 +100,8 @@ export function conversationEntries(item, actions, pending) {
     for (const run of action.runs || []) add("outcome", `${action.id}:${run.scheduledAt}`, run.finishedAt, { ...run, title: action.title })
     if ((!action.runs?.length && (action.result || action.finishedAt)) || action.status === "cancelled" || action.completedBy === "user") {
       if (action.kind !== "reply" || !represented || action.result) {
-        add(completedTask(action) ? "task-completed" : "outcome", action.id, action.finishedAt, represented ? { ...action, draftShown: true } : action, action.finishedAt || action.date)
+        add(completedTask(action) ? "task-completed" : "outcome", action.id, action.finishedAt, represented ? { ...action, draftShown: true } : action,
+          { sortAt: action.finishedAt || action.date, replyId: action.replyId })
       }
     }
   }
@@ -112,4 +138,38 @@ export function conversationEntries(item, actions, pending) {
     }
   }
   return [...events.sort((a, b) => a.sortAt.localeCompare(b.sortAt)), ...tasks.map((entry) => ({ ...entry, outstanding: true }))]
+}
+
+export function groupReplyEffects(timeline) {
+  const replies = timeline.filter(({ type }) => type === "agent-reply")
+  const effects = new Map(replies.map(({ value }) => [value.id, []]))
+  const visible = timeline.filter((entry) => {
+    let replyId = entry.replyId
+    if (!replyId && entry.type === "activity" && entry.value === "Marked done by coop") {
+      // Older closes recorded the event and the answer together without a reply ID.
+      const matches = replies.filter(({ value }) => value.date <= entry.at && value.agentReplyAt &&
+        Math.abs(Date.parse(entry.at) - Date.parse(value.agentReplyAt)) <= 5)
+      if (matches.length === 1) replyId = matches[0].value.id
+    }
+    const group = effects.get(replyId)
+    if (!group) return true
+    group.push(entry)
+    return false
+  })
+  return visible.map((entry) => entry.type === "agent-reply" ? { ...entry, effects: effects.get(entry.value.id) } : entry)
+}
+
+export function groupTimelineTimes(timeline) {
+  let previousMinute
+  function group(entries, compactEffects = false) {
+    return entries.map((entry) => {
+      const minute = Math.floor(Date.parse(entry.at) / 60_000)
+      const hasLabel = Number.isFinite(minute) && entry.type !== "delegation" && entry.type !== "subtasks" &&
+        !(compactEffects && entry.type === "activity")
+      const showTime = !hasLabel || minute !== previousMinute
+      if (hasLabel) previousMinute = minute
+      return { ...entry, showTime, ...(entry.effects?.length && { effects: group(entry.effects, true) }) }
+    })
+  }
+  return group(timeline)
 }

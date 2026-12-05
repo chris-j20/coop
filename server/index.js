@@ -1,21 +1,25 @@
 import express from "express"
 import { randomUUID, timingSafeEqual } from "node:crypto"
-import { mkdtempSync } from "node:fs"
+import { existsSync, mkdtempSync, realpathSync } from "node:fs"
 import { createServer } from "node:http"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { openStore } from "./store.js"
 import { parseAttachments, saveAttachments, serveAttachment } from "./attachments.js"
+import { createTailnetRelease } from "./tailnet-release.js"
 import { openInboxes, saveFolder } from "./inboxes.js"
+import { claimSource, expireSourceClaim, finishSource, sourceReviewActive, sourceStatus } from "./source-sync.js"
+import { pollReviewBridge } from "./review-bridge.js"
+import { browserTaskActive, claimBrowserTask, expireBrowserTasks, finishBrowserTask, pendingBrowserTask } from "./browser-tasks.js"
 import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
 import { applyCoordinatorResult, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator } from "./coordinator.js"
-import { delegateAction, loadProjects } from "./delegation.js"
+import { activateStagedRelease, delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
-import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, requireValue, resolveDelegationReview, reviewSources, scheduleTask, text } from "./digest.js"
+import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text } from "./digest.js"
 import { demo } from "./demo.js"
 import { agentProviders } from "../shared/agents.js"
-import { actionRecommendationId, isActiveAction, isCurrentAction, isUpcomingTask, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
+import { actionRecommendationId, isActiveAction, isCurrentAction, isUpcomingTask, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { folderPaths } from "../shared/folders.js"
 import { inboxRoute } from "../shared/routes.js"
 
@@ -32,13 +36,14 @@ const server = createServer(app)
 const api = express.Router()
 const coordinatorRuns = new Map()
 const delegatedRuns = new Map()
-const projects = loadProjects(directory)
+const localProjects = () => demoMode ? new Map() : loadProjects(directory, root)
 app.disable("x-powered-by")
 
 const localHosts = new Set(["localhost:" + port, "127.0.0.1:" + port])
 const tailnetHosts = new Set((process.env.COOP_ALLOWED_HOSTS || "").toLowerCase().split(",").map((host) => host.trim()).filter(Boolean))
 const tailnetUser = process.env.COOP_TAILSCALE_USER?.trim().toLowerCase()
 const password = process.env.COOP_ACCESS_TOKEN || ""
+const tailnetRelease = dev || demoMode ? null : createTailnetRelease({ checkout: realpathSync(root), port, allowedHosts: tailnetHosts, password })
 const isMutation = (method) => !["GET", "HEAD", "OPTIONS"].includes(method)
 
 app.use((req, res, next) => {
@@ -46,6 +51,7 @@ app.use((req, res, next) => {
   const forwardedHost = req.get("x-forwarded-host")?.toLowerCase()
   const host = forwardedHost || directHost
   const local = !forwardedHost && localHosts.has(directHost)
+  res.locals.coopLocal = local
   if (!local) {
     if (!tailnetHosts.has(host)) return res.status(403).json({ error: "Host is not allowed." })
     // Serve replaces these headers, and the backend only listens on loopback.
@@ -85,7 +91,8 @@ api.get("/inboxes", (_, res) => res.json({ inboxes: inboxDirectory(), deleted: i
 api.post("/inboxes", (req, res) => res.status(201).json(inboxes.create(req.body?.name, req.body?.color)))
 api.patch("/inboxes/:id", (req, res) => res.json(inboxes.update(req.params.id, req.body ?? {})))
 api.delete("/inboxes/:id", (req, res) => {
-  requireValue(!coordinatorRuns.has(req.params.id), "This inbox has work in progress.")
+  const state = inboxes.get(req.params.id)?.get()
+  requireValue(!coordinatorRuns.has(req.params.id) && (!state || !sourceReviewActive(state)), "This inbox has work in progress.")
   res.json(inboxes.remove(req.params.id))
 })
 api.post("/inboxes/:id/restore", (req, res) => {
@@ -107,9 +114,11 @@ function getItem(state, id) {
 }
 
 function status(inbox) {
-  const state = inbox.get()
+  const { sourceReview, ...state } = inbox.get()
+  const items = recoverOpeningRequests(state.items, inboxes.list().map(({ id }) => id === inbox.info.id ? state : inboxes.get(id).get()))
   const turn = coordinatorRuns.get(inbox.info.id)
-  return { ...state, demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
+  return { ...state, items, demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
+    sourceSync: sourceStatus({ ...state, sourceReview }, agentsPaused()),
     coordinatorBusy: Boolean(turn), coordinatorWorkingOn: turn?.itemId ?? null, coordinatorMessageId: turn?.messageId ?? null }
 }
 
@@ -135,13 +144,14 @@ function destinationLabel(id, folderId) {
   return folder ? `${inbox.info.name} / ${folder.path}` : inbox.info.name
 }
 
-function captureTask(inbox, state, response, defaultFolderId, record) {
+function captureTask(inbox, state, response, defaultFolderId, request, record) {
   const destinationId = response.inboxId || inbox.info.id
   const sameInbox = destinationId === inbox.info.id
   const folderId = response.folderId === ":root" ? null : response.folderId || (sameInbox ? defaultFolderId ?? null : null)
   const label = destinationLabel(destinationId, folderId)
   const destination = sameInbox ? state : inboxes.get(destinationId).get()
-  const added = addManualTask(destination, { title: response.title, taskTitle: response.target, body: response.text, folderId }, "coop")
+  const brief = text(response.brief, 3000, "Item brief", true)
+  const added = addManualTask(destination, { title: response.title, taskTitle: response.target, body: response.text, brief, folderId }, "coop", request)
   const location = { id: added.item.id, inboxId: destinationId, folderId }
   const next = record(sameInbox ? added.state : state, location, `Added “${added.item.title}” to ${label}.`)
   if (sameInbox) inbox.save(next, "Create task from coop")
@@ -150,7 +160,8 @@ function captureTask(inbox, state, response, defaultFolderId, record) {
 
 function agentSettings(inbox) {
   return { paused: agentsPaused(), connections: store.get().connections ?? {}, orchestrator: inbox.get().orchestrator ?? null,
-    projects: [...projects.values()].map(({ id, name }) => ({ id, name })) }
+    automaticTailnetRelease: tailnetRelease ? store.get().automaticTailnetRelease === true : null,
+    projects: [...localProjects().values()].map(({ id, name }) => ({ id, name })) }
 }
 
 const agentsPaused = () => store.get().agentsPaused === true
@@ -177,6 +188,19 @@ api.patch("/agents/pause", (req, res) => {
   requireValue(typeof paused === "boolean", "Choose whether to pause agents.")
   store.save({ ...store.get(), agentsPaused: paused }, paused ? "Pause all agents" : "Resume all agents")
   if (paused) for (const controller of [...delegatedRuns.values(), ...Array.from(coordinatorRuns.values(), (turn) => turn.controller)]) controller.abort()
+  if (paused) for (const { id } of inboxes.list()) {
+    const inbox = inboxes.get(id)
+    const state = inbox.get()
+    const next = expireBrowserTasks(expireSourceClaim(state, Date.now(), true), true)
+    if (next !== state) inbox.save(next, "Pause browser work")
+  }
+  res.json(agentSettings(req.inbox))
+})
+
+api.patch("/agents/tailnet-preview", (req, res) => {
+  const { enabled } = req.body ?? {}
+  requireValue(tailnetRelease && typeof enabled === "boolean", "Configure a Coop Tailnet host to enable automatic testing.")
+  store.save({ ...store.get(), automaticTailnetRelease: enabled }, "Update automatic Tailnet preview")
   res.json(agentSettings(req.inbox))
 })
 
@@ -242,6 +266,7 @@ api.get("/work", (req, res) => {
     contextReviews: paused ? [] : state.items.filter(pendingContextReply),
     guidance: state.guidance || [],
     sourceCoverage: state.sourceCoverage ?? null,
+    browserAccess: state.browserAccess ?? null,
     folders: state.folders ?? [],
     folderInstructions: "File reviewed items in a matching folder by including its folderId on ingest. Keep folderId unspecified if the fit is unclear. A user's manual move takes precedence.",
     itemTitleInstructions: "Title each item with its lasting subject, for example Lounge lighting replacement. Keep individual actions in recommendations, for example Follow up on compatible fittings. Keep the item title meaningful after any one action is dismissed, deferred, or done.",
@@ -289,7 +314,7 @@ api.post("/inbox/replies", async (req, res) => {
     const capture = body.match(/^(?:please\s+)?(?:add|create|capture)(?:\s+(?:an?\s+)?(?:task|item|note))?\s*[:–—]?\s+([\s\S]+)$/i)?.[1]?.trim()
     const response = capture ? { ...fallback, operation: "add_task", title: Array.from(capture.split("\n")[0]).slice(0, 120).join(""), text: capture.slice(0, 3000), reply: "Added the task to your inbox." }
       : fallback
-    inbox.save(applyInboxResult(recorded, id, response, state), "Record inbox message")
+    inbox.save(applyInboxResult(recorded, id, response, state, { composed: false }), "Record inbox message")
     return res.status(202).json({ id })
   }
   const controller = new AbortController()
@@ -305,7 +330,7 @@ api.post("/inbox/replies", async (req, res) => {
       requireValue(!controller.signal.aborted && latest.orchestrator === orchestrator && activeConnection(orchestrator) === connection &&
         sessionId && (!orchestrator.sessionId || orchestrator.sessionId === sessionId), "The coordinator changed while this ran. Try again.")
       if (turn.response.operation === "add_task") {
-        captureTask(inbox, latest, turn.response, folderId, (state, location, reply) => ({
+        captureTask(inbox, latest, turn.response, folderId, input, (state, location, reply) => ({
           ...state,
           ...(!orchestrator.sessionId && { orchestrator: { ...orchestrator, sessionId } }),
           inboxMessages: state.inboxMessages.map((entry) => entry.id === id ? { ...entry, answer: reply, answerAt: now(),
@@ -385,7 +410,7 @@ api.post("/items/:id/replies", async (req, res) => {
         const sessionId = demoMode ? null : agentSessionId(orchestrator.provider, turn.sessionId)
         requireValue(demoMode || (sessionId && (!orchestrator.sessionId || orchestrator.sessionId === sessionId)), "The agent returned a different session.")
         if (turn.response.operation === "create_task") {
-          captureTask(req.inbox, latest, turn.response, sent.folderId, (state, location, replyText) => ({
+          captureTask(req.inbox, latest, turn.response, sent.folderId, reply, (state, location, replyText) => ({
             ...applyCoordinatorResult(state, sent, reply.id, tasks, { operation: "reply", reply: replyText }, location),
             ...(sessionId && !orchestrator.sessionId && { orchestrator: { ...orchestrator, sessionId } }),
           }))
@@ -398,7 +423,7 @@ api.post("/items/:id/replies", async (req, res) => {
           const message = `Moved to ${destinationLabel(destinationId, folderId)}.`
           const result = applyCoordinatorResult(latest, sent, reply.id, tasks, { operation: "reply", reply: message })
           if (sessionId && !orchestrator.sessionId) result.orchestrator = { ...orchestrator, sessionId }
-          const location = inboxes.transfer(inboxId, result, item.id, destinationId, folderId)
+          const location = inboxes.transfer(inboxId, result, item.id, destinationId, folderId, { replyId: reply.id })
           if (!res.headersSent) return res.status(201).json({ id: item.id, coordinator: true, closed: Boolean(item.closedAt), location })
           return
         }
@@ -423,6 +448,15 @@ api.post("/items/:id/replies", async (req, res) => {
   if (!demoMode && !agentsPaused()) recorded.scans = recordReview(state.scans, "requested")
   req.inbox.save(recorded, "Record private item reply")
   res.status(201).json({ id: req.params.id, closed: Boolean(getItem(recorded, item.id).closedAt) })
+})
+
+api.post("/items/:id/reply-review/dismiss", (req, res) => {
+  const inbox = req.inbox
+  const state = inbox.get()
+  const item = getItem(state, req.params.id)
+  const updated = dismissContextReview(item, req.body?.replyId)
+  if (updated !== item) inbox.save({ ...state, items: state.items.map((entry) => entry === item ? updated : entry) }, "Dismiss reply review")
+  res.json({ reviewedReplyId: updated.reviewedReplyId })
 })
 
 api.post("/items/:id/move", (req, res) => {
@@ -475,9 +509,74 @@ api.post("/scan/request", (req, res) => {
   res.json(status(req.inbox))
 })
 
+function claimInboxSource(inbox) {
+  const state = inbox.get()
+  const current = expireSourceClaim(state)
+  const claim = claimSource(current)
+  if (claim || current !== state) inbox.save(claim?.state ?? current, claim ? "Start browser source review" : "Expire source review claim")
+  return claim?.work ? { inbox: inbox.info, ...claim.work } : null
+}
+
+function finishInboxSource(inbox, report) {
+  requireValue(!agentsPaused(), "Resume agents before reporting a source review.")
+  const next = finishSource(inbox.get(), report)
+  inbox.save(next, "Record browser source review")
+  return next.scans
+}
+
+function handleReviewWorker(request) {
+  const command = request?.command
+  if (command === "claim-scan" || command === "claim-browser") {
+    if (agentsPaused()) return null
+    const all = inboxes.list().map(({ id }) => inboxes.get(id))
+    if (all.some((inbox) => sourceReviewActive(inbox.get()) || browserTaskActive(inbox.get()))) return null
+    if (command === "claim-browser") {
+      const pending = all.map((inbox) => ({ inbox, state: inbox.get() }))
+        .map((entry) => ({ ...entry, action: pendingBrowserTask(entry.state) }))
+        .filter(({ action }) => action)
+        .sort((a, b) => a.action.date.localeCompare(b.action.date))[0]
+      if (pending) {
+        const { inbox, state, action } = pending
+        const claim = claimBrowserTask(state, action)
+        inbox.save(claim.state, "Start Chrome investigation")
+        return { inbox: inbox.info, ...claim.work }
+      }
+    }
+    const pending = all
+      .filter((inbox) => inbox.get().scans.requestedAt)
+      .sort((a, b) => a.get().scans.requestedAt.localeCompare(b.get().scans.requestedAt))
+    for (const inbox of pending) {
+      const claim = claimInboxSource(inbox)
+      if (claim) return { ...claim, kind: "source" }
+    }
+    return null
+  }
+  requireValue((command === "finish-scan" || command === "finish-browser") && typeof request.inboxId === "string", "Choose an inbox for the browser report.")
+  const inbox = inboxes.get(request.inboxId)
+  requireValue(inbox, "Unknown inbox.")
+  if (command === "finish-browser") {
+    requireValue(!agentsPaused(), "Resume agents before reporting a Chrome investigation.")
+    const next = finishBrowserTask(inbox.get(), request.report)
+    inbox.save(next, "Record Chrome investigation result")
+    return { recorded: true }
+  }
+  return finishInboxSource(inbox, request.report)
+}
+
+api.post("/scan/claim", (req, res) => {
+  requireValue(res.locals.coopLocal && !demoMode, "Use the local Coop CLI to claim a source review.")
+  const chromeBusy = inboxes.list().some(({ id }) => browserTaskActive(inboxes.get(id).get()))
+  res.json(agentsPaused() || chromeBusy ? null : claimInboxSource(req.inbox))
+})
+
 api.post("/scan/finish", (req, res) => {
   requireValue(!demoMode, "Use a regular instance to report a scan.")
   const state = req.inbox.get()
+  if (req.body?.claimId != null) {
+    requireValue(res.locals.coopLocal && !agentsPaused(), "Use the local Coop CLI with agents running to report this source review.")
+    return res.json(finishInboxSource(req.inbox, req.body))
+  }
+  requireValue(!sourceReviewActive(state), "Report the active browser source review with its claim ID.")
   const summary = text(req.body?.summary, 3000, "Scan summary")
   const success = req.body?.success !== false
   const scans = recordReview(state.scans, success ? "finished" : "failed", summary)
@@ -497,13 +596,18 @@ api.patch("/settings", (req, res) => {
 })
 
 api.patch("/settings/sources", (req, res) => {
-  const input = req.body?.sourceCoverage
+  const { sourceCoverage: input, browserAccess } = req.body ?? {}
   requireValue(input && typeof input === "object" && !Array.isArray(input), "Choose which sources to cover.")
   const sourceCoverage = Object.fromEntries(Object.entries(input).map(([source, entry]) => {
     requireValue(reviewSources.includes(source) && typeof entry?.enabled === "boolean", "Choose a supported source.")
     return [source, { enabled: entry.enabled, advice: text(entry.advice, 4000, "Source advice", true) }]
   }))
-  req.inbox.save({ ...req.inbox.get(), sourceCoverage }, "Save source coverage")
+  const state = req.inbox.get()
+  const browser = browserAccess === undefined ? state.browserAccess : {
+    profile: text(browserAccess?.profile, 120, "Chrome profile", true),
+    guidance: text(browserAccess?.guidance, 4000, "Chrome guidance", true),
+  }
+  req.inbox.save({ ...state, sourceCoverage, browserAccess: browser }, "Save source coverage")
   res.json(sourceCoverage)
 })
 
@@ -515,27 +619,46 @@ function proposedAction(state, input) {
   return { item, action, pending }
 }
 
-function startDelegation(inbox, action, provider) {
-  if (delegatedRuns.has(action.id)) return
+function runDelegatedWork(inbox, actionId, run) {
+  if (delegatedRuns.has(actionId)) return
   const controller = new AbortController()
-  delegatedRuns.set(action.id, controller)
+  delegatedRuns.set(actionId, controller)
   const update = (change) => {
     const state = inbox.get()
-    const queue = state.queue.map((entry) => entry.id === action.id && entry.status === "claimed" ? change(entry) : entry)
+    const queue = state.queue.map((entry) => entry.id === actionId && entry.status === "claimed" ? change(entry) : entry)
     inbox.save({ ...state, queue }, "Update coop delegation")
   }
-  void delegateAction({ action, provider, projects, codexReady: () => Boolean(activeConnection({ provider: "chatgpt" })),
-    signal: controller.signal, update, demo: demoMode }).catch((error) => console.error("Could not record coop delegation:", error.message))
-    .finally(() => delegatedRuns.delete(action.id))
+  void run(controller.signal, update).catch((error) => console.error("Could not record coop delegation:", error.message))
+    .finally(() => delegatedRuns.delete(actionId))
+}
+
+function startDelegation(inbox, action, provider) {
+  const snapshot = inbox.get()
+  const item = snapshot.items.find(({ id }) => id === action.itemId)
+  const folder = folderPaths(snapshot.folders).find(({ id }) => id === item?.folderId)
+  const replyId = action.delegation.replyId
+  const request = replyId && (item?.replies?.find(({ id }) => id === replyId) ?? snapshot.inboxMessages?.find(({ id }) => id === replyId))
+  const context = { itemTitle: item?.title, folder: folder?.path, request: request?.body, approvedProposal: action.delegation.approvedProposal,
+    browserAvailable: Boolean(snapshot.browserAccess?.profile && existsSync(browserWorkerFile)) }
+  runDelegatedWork(inbox, action.id, (signal, update) => delegateAction({ action, context, provider, projects: localProjects(), tailnetRelease,
+    attachmentDirectory: store.folder,
+    automaticTailnetRelease: () => store.get().automaticTailnetRelease === true,
+    codexReady: () => Boolean(activeConnection({ provider: "chatgpt" })), signal, update, demo: demoMode }))
 }
 
 for (const { id } of inboxes.list()) {
   const inbox = inboxes.get(id)
   const state = inbox.get()
-  if (state.queue.some((action) => action.delegation && action.status === "claimed")) {
-    const queue = state.queue.map((action) => !action.delegation || action.status !== "claimed" ? action : {
-      ...action, status: "needs-review", result: "Coop restarted before it could record the final result. Check the linked thread if one was opened.",
-      finishedAt: now(), delegation: { ...action.delegation, retryable: !action.delegation.threadId && !action.delegation.turnId },
+  if (state.queue.some((action) => action.delegation && action.delegation.route !== "browser" && action.status === "claimed")) {
+    const queue = state.queue.map((action) => {
+      if (!action.delegation || action.delegation.route === "browser" || action.status !== "claimed") return action
+      const release = action.delegation.release
+      if (release?.deploying) return { ...action, status: "needs-review", delegation: { ...action.delegation,
+        release: { ...release, deploying: false, error: "Coop restarted before verifying this deployment. Deploy again to check the staged build." } } }
+      return { ...action, status: "needs-review", result: release?.status === "awaiting-deploy"
+        ? "Awaiting deploy. Coop restarted before verifying the release. Retry to check the staged build."
+        : "Coop restarted before it could record the final result. Check the linked thread if one was opened.",
+        finishedAt: now(), delegation: { ...action.delegation, retryable: !release && !action.delegation.threadId && !action.delegation.turnId } }
     })
     inbox.save({ ...state, queue }, "Recover interrupted delegations")
   }
@@ -547,7 +670,7 @@ api.post("/queue", (req, res) => {
   requireValue(!requiresHuman(pending), "This task needs a human. Mark it done when it’s finished.")
   requireValue(!isUpcomingTask(pending), "This task is still upcoming. Change its start date first.")
   const shouldDelegate = !demoMode && action.kind === "task" && activeConnection(state.orchestrator)
-  if (shouldDelegate) Object.assign(action, { status: "claimed", delegation: { events: [] } })
+  if (shouldDelegate) Object.assign(action, { status: "claimed", delegation: { events: [], approvedProposal: true } })
   const label = action.schedule ? "Follow-up scheduled" : action.kind === "reply" ? "Reply approved and queued" : "Agent task approved and queued"
   event(item, label + (action.title ? ": " + action.title : ""))
   req.inbox.save({ ...state, queue: [...state.queue, action], items: state.items.map((entry) => entry.id === item.id ? item : entry) }, action.schedule ? "Schedule follow-up" : "Approve action")
@@ -587,6 +710,29 @@ api.post("/queue/:id/review", (req, res) => {
   res.json(next.queue.find((entry) => entry.id === action.id).delegation.review)
 })
 
+api.post("/queue/:id/deploy", (req, res) => {
+  const inbox = req.inbox
+  const state = inbox.get()
+  const action = state.queue.find(({ id }) => id === req.params.id)
+  const release = action?.delegation?.release
+  requireValue(!agentsPaused(), "Resume agents before deploying.")
+  requireValue(needsDeployment(action) && !release.deploying && !release.rebuildRequired && release.status === "awaiting-deploy" && tailnetRelease && release.url === tailnetRelease.tailnet &&
+    !delegatedRuns.has(action.id) && !getItem(state, action.itemId).closedAt, "This deployment is not available.")
+  const deploying = { ...action, status: "claimed", delegation: { ...action.delegation, release: { ...release, deploying: true, error: null } } }
+  inbox.save({ ...state, queue: state.queue.map((entry) => entry === action ? deploying : entry) }, "Start Coop Tailnet deployment")
+  runDelegatedWork(inbox, action.id, (signal, update) => activateStagedRelease({ actionId: action.id, release, tailnetRelease, signal, update, followUp: true }))
+  res.status(202).json({ id: action.id })
+})
+
+api.patch("/queue/:id/deploy", (req, res) => {
+  const state = req.inbox.get()
+  const action = state.queue.find(({ id }) => id === req.params.id)
+  requireValue(action, "Unknown action.")
+  const next = resolveDeployment(state, getItem(state, action.itemId), action.id, req.body?.status)
+  if (next !== state) req.inbox.save(next, "Close Coop deployment task")
+  res.json(next.queue.find(({ id }) => id === action.id).delegation.release.resolution)
+})
+
 api.patch("/queue/:id/outcome", (req, res) => {
   const state = req.inbox.get()
   const action = state.queue.find((entry) => entry.id === req.params.id)
@@ -623,13 +769,14 @@ function claimAction(req, res, kinds) {
   requireValue(!demoMode, "Use a regular instance to claim work.")
   if (agentsPaused()) return res.json(null)
   const state = req.inbox.get()
-  const action = state.queue.find((entry) => (!kinds || kinds.includes(entry.kind)) && !requiresHuman(entry) && actionIsReady(entry))
+  const action = state.queue.find((entry) => entry.delegation?.route !== "browser" &&
+    (!kinds || kinds.includes(entry.kind)) && !requiresHuman(entry) && actionIsReady(entry))
   if (!action) return res.json(null)
   const item = { ...getItem(state, action.itemId) }
   const claimed = { ...action, status: "claimed", claimedAt: now(), ...(action.schedule ? { claimId: randomUUID() } : {}) }
   event(item, (action.schedule ? "Scheduled check claimed by agent" : "Approved action claimed by agent") + (action.title ? ": " + action.title : ""))
   req.inbox.save({ ...state, queue: state.queue.map((entry) => entry.id === action.id ? claimed : entry), items: state.items.map((entry) => entry.id === item.id ? item : entry) }, "Claim queued action")
-  res.json({ action: claimed, item })
+  res.json({ action: claimed, item, browserAccess: state.browserAccess ?? null })
 }
 
 api.post("/queue/claim", (req, res) => claimAction(req, res))
@@ -685,19 +832,27 @@ app.use((error, req, res, next) => {
 })
 
 const startedAt = now()
+const browserWorkerFile = store.folder + ".review-worker.json"
 function tick() {
   for (const { id } of inboxes.list()) {
     try {
       const inbox = inboxes.get(id)
       const previous = inbox.get()
-      const state = expireSchedules(previous)
-      if (state !== previous) inbox.save(state, "Advance scheduled follow-ups")
-      if (demoMode || agentsPaused() || !state.settings.minutes || state.settings.scheduleEnabled === false || state.scans.requestedAt) continue
-      const last = Date.parse(state.scans.finishedAt || inbox.createdAt || startedAt)
-      if (Date.now() - last >= state.settings.minutes * 60_000) requestScan(inbox, state, "scheduled")
+      const escalations = expireSchedules(previous)
+      const state = expireBrowserTasks(expireSourceClaim(escalations, Date.now(), agentsPaused()), agentsPaused())
+      if (state !== previous) inbox.save(state, state !== escalations ? "Expire browser claims" : "Advance scheduled follow-ups")
+      if (demoMode || agentsPaused()) continue
+      if (!state.scans.requestedAt && state.settings.minutes && state.settings.scheduleEnabled !== false) {
+        const last = Date.parse(state.scans.finishedAt || inbox.createdAt || startedAt)
+        if (Date.now() - last >= state.settings.minutes * 60_000) requestScan(inbox, state, "scheduled")
+      }
     } catch (error) {
       console.error(error.message)
     }
+  }
+  if (!demoMode) {
+    try { pollReviewBridge(browserWorkerFile, handleReviewWorker) }
+    catch (error) { console.error("Review worker: " + error.message) }
   }
 }
 tick()

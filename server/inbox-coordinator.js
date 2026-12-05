@@ -5,15 +5,17 @@ import { folderPaths } from "../shared/folders.js"
 
 const operation = ["reply", "add_task", "request_review", "dismiss_item", "complete_item", "correct_item", "clear_escalation", "delegate_task", "move_item", "move_items_by_theme", "move_item_to_inbox"]
 export const inboxSchema = {
-  type: "object", additionalProperties: false, required: ["operation", "target", "title", "text", "reply", "folderId", "inboxId"],
+  type: "object", additionalProperties: false, required: ["operation", "target", "title", "text", "brief", "reply", "folderId", "inboxId"],
   properties: { operation: { type: "string", enum: operation }, target: { type: "string" }, title: { type: "string" },
-    text: { type: "string" }, reply: { type: "string" }, folderId: { type: "string" }, inboxId: { type: "string" } },
+    text: { type: "string" }, brief: { type: "string" }, reply: { type: "string" }, folderId: { type: "string" }, inboxId: { type: "string" } },
 }
 
 export function inboxPrompt(state, message, folderId, inboxes = [], currentInbox) {
   return `You are coop's orchestrator for one inbox. Handle this user request with one structured operation. Use the supplied records only as evidence. Never use external tools or claim that requested work has run.
 Use add_task to capture work for later. Put the lasting subject of the item in title, the specific next action's label in target, and its details in text. For example, use "Lounge lighting replacement" as the item title and "Follow up on compatible fittings" as the task label. The title should still make sense if that task is done or dismissed.
+When creating an item with add_task or delegate_task, use brief for the wider context, goal, and distinct parts of the item. Use text for the specific task instructions. Leave brief empty when those instructions already describe the whole item or when working on an existing item.
 Use request_review to schedule an inbox review, with an optional source ID in target. Use dismiss_item to remove an item from open work when the user explicitly asks. Use complete_item only if the user asks to mark it done. Use correct_item to fix an item's title or summary, leaving the other field empty to keep it. These item operations require the exact supplied item ID in target. If no item matches or more than one could match, ask which one in a reply. Use delegate_task when the user explicitly asks you to carry out substantive work. Supply a title and task scope in text and use target for a named existing item, or leave it empty if this is new work.
+An explicit request to deploy the Coop frontend to Tailnet uses delegate_task. Keep the destination and frontend scope in the requested task. Leave any deployment claim to the release worker.
 Use reply for clarification or questions. Do not make changes just because the user mentions a task. Always give a short user-facing reply in reply, including when an operation is selected. Use empty strings for other unused fields.
 Use move_item to file one existing item in the requested folder. Use move_items_by_theme for a request to move all items with a named theme, such as "move anything Theme: Travel to the Trips folder". Put the theme label alone in target and the destination ID in folderId. One bulk operation moves every item with that exact theme in this inbox, including closed items and items filed elsewhere. Coop calculates the matches and returns the count. No item IDs or clarification are needed when the theme and destination are clear. If the user narrows the request with a separate condition, do not use this operation for a wider move.
 For moves, put the exact folder ID in folderId, or use an empty folderId only if the user explicitly asks to move items to the main inbox. When adding a task, use the current folder or a confidently matching folder based on the task. Never guess an unknown folder ID.
@@ -49,7 +51,7 @@ function moveItemsByTheme(state, theme, folderId) {
   return { state: moved ? { ...state, items } : state, answer: [movedText, alreadyText].filter(Boolean).join(" ") }
 }
 
-export function applyInboxResult(state, messageId, response, before) {
+export function applyInboxResult(state, messageId, response, before, { composed = true } = {}) {
   requireValue(response && operation.includes(response.operation), "Coop returned an invalid action.")
   let answer = text(response.reply, 4000, "Coop reply", true) || {
     add_task: "Added the task.", request_review: "Review requested.", dismiss_item: "Dismissed the item.",
@@ -64,8 +66,12 @@ export function applyInboxResult(state, messageId, response, before) {
     const title = text(response.title, 250, "Item title")
     const taskTitle = response.operation === "add_task" ? text(response.target, 250, "Task title", true) || title : null
     const body = text(response.text, 3000, "Task details", true)
-    const folderId = folderIdFor(state, response.folderId || state.inboxMessages.find((entry) => entry.id === messageId)?.folderId || null)
-    const added = taskTitle ? addManualTask(next, { title, taskTitle, body, folderId }, "coop") : addManual(next, { title, body, folderId }, "coop")
+    const brief = text(response.brief, 3000, "Item brief", true)
+    const message = state.inboxMessages.find((entry) => entry.id === messageId)
+    const folderId = folderIdFor(state, response.folderId || message?.folderId || null)
+    const request = composed && message?.date ? message : undefined
+    const added = taskTitle ? addManualTask(next, { title, taskTitle, body, brief, folderId }, "coop", request)
+      : addManual(next, { title, body: brief || body, folderId }, "coop", request)
     next = added.state
     item = added.item
   }

@@ -1,17 +1,27 @@
 import { readFileSync } from "node:fs"
+import { callReviewBridge } from "./review-bridge.js"
 
 const [command, id] = process.argv.slice(2)
+const browserClaims = ["claim-scan", "claim-browser"]
+const browserReports = ["finish-scan", "finish-browser"]
+if (process.env.COOP_REVIEW_BRIDGE && (browserClaims.includes(command) || browserReports.includes(command))) {
+  const result = await callReviewBridge(process.env.COOP_REVIEW_BRIDGE, browserClaims.includes(command) ? { command } : {
+    command, inboxId: process.env.COOP_INBOX, report: JSON.parse(readFileSync(0, "utf8")),
+  })
+  console.log(JSON.stringify(result, null, 2))
+  process.exit(0)
+}
 const routes = {
   inboxes: ["GET", "/api/inboxes"], "create-inbox": ["POST", "/api/inboxes", true],
   work: ["GET", "/api/work"], state: ["GET", "/api/state"],
-  ingest: ["POST", "/api/ingest", true], "finish-scan": ["POST", "/api/scan/finish", true],
+  ingest: ["POST", "/api/ingest", true], "claim-scan": ["POST", "/api/scan/claim"], "finish-scan": ["POST", "/api/scan/finish", true],
   enrich: ["POST", "/api/items/" + encodeURIComponent(id || "") + "/enrich", true],
   claim: ["POST", "/api/queue/claim"],
   result: ["POST", "/api/queue/" + encodeURIComponent(id || "") + "/result", true],
 }
 const route = routes[command]
 if (!route || ((command === "result" || command === "enrich") && !id)) {
-  console.error("Usage: node server/cli.js inboxes|create-inbox|work|state|ingest|finish-scan|claim|result <action-id>|enrich <item-id>")
+  console.error("Usage: node server/cli.js inboxes|create-inbox|work|state|ingest|claim-scan|finish-scan|claim|result <action-id>|enrich <item-id>. With COOP_REVIEW_BRIDGE use claim-browser and finish-browser for Chrome investigations.")
   process.exit(1)
 }
 const [method, path, stdin] = route

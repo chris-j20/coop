@@ -24,7 +24,7 @@ Open [coop](http://127.0.0.1:4357). Use **Request review** to flag an initial pa
 
 Use the inbox switcher at the top left to create or switch inboxes. The default inbox is **Personal**. Each inbox has its own items, queue, history, saved guidance and review settings in the private local dataset.
 
-Use **Settings → Inboxes** to create and rename inboxes and their folders. Browse folders in the Inbox and move an item from its **Triage** dialog. In the main Inbox composer, ask coop to add a task, request a review, correct an item, or dismiss it. **Activity** shows recent reviews, handoffs, and manual changes across the current view.
+Use **Settings → Inboxes** to manage folders. To move a folder with its contents and subfolders, choose **Edit** beside it and change its **Parent folder**. To move an item, open it and choose **Move**, then select the destination inbox and folder. In the main Inbox composer, ask coop to add a task, request a review, correct an item, or dismiss it. **Activity** shows recent reviews, handoffs, and manual changes across the current view.
 
 ## Migrate from Codigest
 
@@ -58,7 +58,15 @@ Choose a verified provider as the inbox’s orchestrator. **New headless session
 
 For approved tasks, the orchestrator chooses a project thread, a Codex subagent, or a simple direct response. Work requiring a connected source can go to the review or agent queue. The item history shows the handoff, agent messages, and elapsed time. After a Codex turn, review the result before marking the task done.
 
-To enable project threads, add `projects.json` to the private coop data directory (or set `COOP_PROJECTS_FILE`) and restart coop. Each key is a project ID, and each entry provides a display name, absolute folder path, and a description the orchestrator uses when choosing a project. Start Codex Desktop and add the same folders as local projects to group the new threads in its sidebar. Verify ChatGPT in **Settings → Agents** to let coop start Codex threads and subagents.
+Coop discovers local Git checkouts directly under `~/Repositories` and includes its own checkout when run from source. Set `COOP_REPOSITORIES_DIR` to change the discovery directory, or to an empty value to skip scanning it. Name the repository in a development request or put the item in a folder named for the project. An explicit work target takes precedence over the folder. Codex work threads can search public documentation and read relevant local repositories for reference. Project edits stay in the assigned checkout.
+
+For a running Coop instance with one Tailnet host in `COOP_ALLOWED_HOSTS`, ask Coop to “Deploy the Coop frontend to Tailnet,” or include “and deploy it to Tailnet” in a frontend change request. The project worker prepares a tested frontend build, then the release worker activates it on the existing instance. A finished run with a staged release still pending has an **Awaiting deploy** task beneath it. Use **Deploy** to publish and verify the staged build, **Done** to record a deployment you completed, or **Dismiss** to close the task. A failed verification restores the previous frontend. Backend releases require a separate rollout.
+
+Enable **Settings → Agents → Test Coop changes on Tailnet** to make that handoff automatic for local development of Coop. Read-only work finishes normally. A change to the backend or its shared code shows **Awaiting backend deploy** so you can see when a supervised rollout is still needed.
+
+Multiple Codex threads can work in the same checkout. They share the working tree. Coop publishes one Tailnet build at a time and checks that the staged build still matches the checkout before publishing it.
+
+For other locations or a custom project name, add `projects.json` to the private coop data directory or set `COOP_PROJECTS_FILE`. Each key is a project ID. Each entry provides a display name, absolute folder path, and optional description. Configured projects take precedence over discovered checkouts. Start Codex Desktop and add the same folders as local projects to group the new threads in its sidebar. Verify ChatGPT in **Settings → Agents** to let coop start Codex threads and subagents.
 
 ```json
 {
@@ -70,7 +78,15 @@ To enable project threads, add `projects.json` to the private coop data director
 
 Use **Settings → Sources** to choose apps and save source-specific advice for each inbox. Keep access credentials in the agent’s integrations. Existing agent configuration supplies coverage until sources are saved in coop.
 
-Have a scheduled agent session run `node server/cli.js work` from this checkout. It returns the selected inbox, review request, lookback, outstanding items, replies awaiting review, saved guidance, manual notes awaiting enrichment, and count of actions released for execution. The agent can also initiate a review of its own. Use a single review worker per inbox. The UI requests reviews on each inbox's configured schedule, and your separate agent runner determines when they are picked up.
+Coop schedules reviews for each inbox in **Settings → Reviews**. Set the inbox’s Chrome profile and account instructions in **Settings → Sources → Chrome access**. These instructions apply to both source reviews and Chrome investigations. Source advice still applies when reviewing that specific app. Use a local browser-capable agent as the worker. It can poll `COOP_INBOX=<inbox-id> node server/cli.js claim-scan` and check the claimed source using the returned Chrome guidance, source advice, lookback, and outstanding items. A `null` claim means there is no review for that inbox.
+
+Send a completed claim and its findings to `COOP_INBOX=<same-inbox-id> node server/cli.js finish-scan`. Pass JSON with `claimId`, `success`, `summary`, and optional `items` in the ingest format below. Report access gaps with `success: false`. **Activity** shows when the agent starts and finishes a source review, any access gaps, and the time since each source's last successful check. An interrupted claim expires and becomes available to a worker again. Keep sync read-only in the source apps. Review can prepare a proposal in Coop for separate approval.
+
+For sandboxed workers on the same Mac, Coop supports a private directory for claim and finish requests. Put `{"directory":"/absolute/path/to/private-review-worker"}` in a sibling of the data directory named `<data-directory>.review-worker.json`. Use a directory owned by your user with mode 0700 that the worker can write. Set `COOP_REVIEW_BRIDGE` to that path when calling the CLI. In this mode, `claim-scan` picks the oldest eligible review across inboxes. Set `COOP_INBOX` to the inbox in that claim when calling `finish-scan`.
+
+Use `claim-browser` on that bridge to pick up approved read-only browser investigations as well as source reviews. A job with `kind: "investigation"` includes the task and the inbox’s Chrome access instructions. Report its result with `finish-browser`, passing the returned inbox ID in `COOP_INBOX` and JSON with `actionId`, `claimId`, and `result`. A job with `kind: "source"` uses `finish-scan`. Coop records the investigation and its outcome in Activity.
+
+`node server/cli.js work` also returns the selected inbox, review request, lookback, outstanding items, replies awaiting review, saved guidance, manual notes awaiting enrichment, and count of actions released for execution. Existing review workers can continue to use it.
 
 The work response includes `sourceCoverage`. When configured, review only enabled sources and follow their advice. A coordinator can also queue a source review from **Message coop**. The pending message appears in `contextReviews`, with `reviewSource` when the request names a specific app. The review worker reports what it checked and any access gaps.
 
@@ -110,8 +126,8 @@ Each note added through **New item** is saved immediately. On every poll, check 
 ### Review sources and run approved actions
 
 1. Scan new activity and recheck outstanding items against their original sources, including items older than the lookback. Classify each case as `Must act`, `Can contribute`, `FYI`, or `Ignored`.
-2. Pipe a JSON object of up to 200 cases at a time into `node server/cli.js ingest`. Reuse a stable case ID for the same inquiry across repeated scans. Use source-qualified message IDs so messages from different apps can share a case.
-3. After a scan use `node server/cli.js finish-scan`. Pass JSON such as `{"summary":"Reviewed recent mail and rechecked 8 outstanding items.","success":true}`. Set `success` to false and report the gap if a source could not be checked. The CLI prints JSON to standard output.
+2. Prepare up to 200 cases per report. Reuse a stable case ID for the same inquiry across repeated scans. Use source-qualified message IDs so messages from different apps can share a case.
+3. After a browser review, submit the report and cases together using `finish-scan` and its claim ID. An existing unclaimed review worker can continue to use `ingest` followed by `finish-scan` with a summary and success flag.
 4. `node server/cli.js claim` claims one released action or due scheduled check and returns its exact approved text and source context, or `null`. Recheck the original source immediately before acting. If it is already handled, record that evidence and skip the action. If the recipient or circumstances changed, report `needs-review` for a fresh decision.
 5. Send an approved reply verbatim to its approved recipient or complete the claimed task. Report the outcome with `node server/cli.js result <action-id>` and JSON containing `status` (`done`, `skipped`, or `needs-review`) and `result`. For a task that fully resolves the case, include `closesItem: true`. coop closes it once the other recommendations and approved actions are settled. Report interrupted or uncertain external sends for review and verify their outcome before any retry.
 

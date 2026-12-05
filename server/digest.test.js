@@ -4,15 +4,15 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { actionIsReady, addActionNextSteps, addContextReply, addManual, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, expireSchedules, finishAction, finishManually, ingest, makeAction, moveItem, patchItem, recordReview, resolveDelegationReview, scheduleTask } from "./digest.js"
-import { delegationReviewReason, isCurrentAction, isUpcomingTask, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
+import { actionIsReady, addActionNextSteps, addContextReply, addManual, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, expireSchedules, finishAction, finishManually, ingest, makeAction, moveItem, patchItem, recordReview, recoverOpeningRequests, resolveDelegationReview, resolveDeployment, scheduleTask } from "./digest.js"
+import { delegationReviewReason, isCurrentAction, isUpcomingTask, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { applyCoordinatorResult, coordinatorPrompt, coordinatorTasks } from "./coordinator.js"
 import { applyInboxResult, inboxPrompt } from "./inbox-coordinator.js"
-import { conversationEntries } from "../shared/conversation.js"
+import { capturedBrief, conversationEntries, groupReplyEffects, groupTimelineTimes } from "../shared/conversation.js"
 import { nextFollowUp } from "../shared/follow-ups.js"
 import { openStore } from "./store.js"
 import { openInboxes, saveFolder } from "./inboxes.js"
-import { folderPaths } from "../shared/folders.js"
+import { folderPaths, folderSubtreeIds } from "../shared/folders.js"
 import { parseAttachments } from "./attachments.js"
 
 const empty = { items: [], queue: [] }
@@ -130,8 +130,38 @@ test("a coordinator decision replaces the proposal and duplicate completion log 
   const history = conversationEntries(completed.items[0], completed.queue, [])
   assert.equal(history.filter(({ type }) => type === "task-completed").length, 1)
   assert.equal(history.find(({ type }) => type === "task-completed").value.outcomeLabel, "Chose digital proofing")
+  assert.equal(groupReplyEffects(history).find(({ type }) => type === "agent-reply").effects[0].type, "task-completed")
   assert.ok(!history.some(({ type, value }) => type === "proposal" || (type === "activity" && value.startsWith("Task marked done by coop"))))
   assert.equal(completed.items[0].closedAt, null)
+})
+
+test("item chat groups saved receipts and runs under their replies and preserves activity timestamps", () => {
+  const captured = ingest(empty, [first])
+  const posted = addContextReply(captured, captured.items[0], { body: "Close this item." }, { coordinator: true })
+  const item = posted.items[0]
+  const [reply] = item.replies
+  const next = applyCoordinatorResult(posted, item, reply.id, [], { operation: "mark_item_done", reply: "I closed this item." }).items[0]
+  const receipt = next.activity.find(({ text }) => text === "Marked done by coop")
+  assert.equal(receipt.replyId, reply.id)
+
+  const { replyId, ...legacyReceipt } = receipt
+  const at = "2030-01-05T10:00:04.000Z"
+  const confirmed = { ...next.replies[0], date: "2030-01-05T10:00:03.000Z", agentReplyAt: at }
+  const unrelated = { id: "manual", text: "Moved to House by you", date: at }
+  const run = { id: "run", itemId: item.id, title: "Check the fixture", date: "2030-01-05T10:00:03.900Z", status: "claimed",
+    delegation: { replyId, events: [] } }
+  for (const close of [receipt, legacyReceipt]) {
+    const closed = { ...next, replies: [confirmed], activity: [unrelated, { ...close, date: "2030-01-05T10:00:03.999Z" }] }
+    const chronological = conversationEntries(closed, [run], [])
+    const actualReceipt = chronological.find(({ value }) => value === close.text)
+    assert.equal(actualReceipt.at, "2030-01-05T10:00:03.999Z")
+    const grouped = groupReplyEffects(chronological)
+    assert.ok(grouped.some(({ value }) => value === unrelated.text))
+    assert.ok(!grouped.includes(actualReceipt))
+    assert.deepEqual(grouped.find(({ type }) => type === "agent-reply").effects.map(({ id }) => id), ["delegation:run", actualReceipt.id])
+  }
+  const later = { ...next, replies: [confirmed], activity: [{ ...legacyReceipt, date: "2030-01-05T10:00:03.000Z" }] }
+  assert.ok(groupReplyEffects(conversationEntries(later, [], [])).some(({ value }) => value === legacyReceipt.text))
 })
 
 test("retrying an optimistic message keeps one stored reply", () => {
@@ -159,7 +189,7 @@ test("delegated project work has one chronological history and an outstanding re
   assert.deepEqual(events.filter((entry) => !entry.outstanding && entry.type.startsWith("delegat")).map((entry) => entry.type), [
     "delegation", "delegate-activity", "delegate-activity", "delegate-message", "delegate-result",
   ])
-  assert.deepEqual(events.filter((entry) => entry.outstanding).map((entry) => entry.type), ["delegate-review"])
+  assert.ok(!events.some((entry) => entry.outstanding))
   assert.equal(delegationReviewReason(action), "Test on the device. The hardware was unavailable.")
   const state = { items: [item], queue: [action] }
   assert.equal(coordinatorTasks(item, [action])[0].type, "review")
@@ -174,6 +204,32 @@ test("delegated project work has one chronological history and an outstanding re
   assert.equal(conversationEntries(reviewed.items[0], [done], []).filter((entry) => entry.type === "delegation").length, 1)
   const newer = ingest(reviewed, [{ ...source, messages: [...source.messages, { ...source.messages[0], id: "new", date: "2026-05-03T01:00:00Z" }] }])
   assert.equal(pendingRecommendations(newer.items[0], newer.queue).length, 0)
+})
+
+test("a deployment follow-up settles independently of its completed run", () => {
+  const item = ingest(empty, [first]).items[0]
+  const finishedAt = "2026-05-02T01:00:05Z"
+  const events = [{ type: "message", at: finishedAt, text: "The changes are complete." }]
+  for (const releaseStatus of ["awaiting-deploy", "awaiting-backend-deploy"]) {
+    const action = { id: "run", itemId: item.id, kind: "task", title: "Update Coop", finishedAt, status: "needs-review",
+      delegation: { events, release: { status: releaseStatus } } }
+    const state = { ...empty, items: [item], queue: [action] }
+    assert.ok(needsDeployment(action))
+    assert.ok(!needsDelegationReview(action))
+    assert.ok(coordinatorTasks(item, [action]).some(({ type }) => type === "deployment"))
+    for (const status of ["done", "dismissed"]) {
+      const updated = resolveDeployment(state, item, action.id, status)
+      const [closed] = updated.queue
+      assert.equal(closed.delegation.release.resolution.status, status)
+      assert.equal(closed.finishedAt, finishedAt)
+      assert.equal(closed.delegation.events, events)
+      assert.equal(updated.items[0].closedAt, null)
+      assert.ok(!needsDeployment(closed) && !needsDelegationReview(closed))
+      assert.equal(resolveDeployment(updated, updated.items[0], action.id, status), updated)
+    }
+    const running = { ...action, status: "claimed", delegation: { events, release: { status: releaseStatus, deploying: true } } }
+    assert.throws(() => resolveDeployment({ ...state, queue: [running] }, item, action.id, "dismissed"), /no longer open/)
+  }
 })
 
 test("dismissal by the coordinator leaves the item open and stays dismissed after a review", () => {
@@ -227,12 +283,119 @@ test("a captured task and its parent item have independent titles", () => {
   assert.equal(dismissed.closedAt, null)
 })
 
+test("Coop captures the exact opening request separately from the authored brief and task prompt", () => {
+  const request = { id: "request", date: "2026-05-01T09:00:00.000Z", body: "Can you fix the gate?", attachments: [{ id: "fixture", name: "gate.png" }] }
+  const inbox = { ...empty, scans: {}, inboxMessages: [request] }
+  const response = { operation: "delegate_task", title: "Gate repair", brief: "Restore the gate and confirm the latch still works.",
+    text: "Adjust the lower hinge and check that the gate closes.", reply: "I’ll find a worker." }
+  const captured = applyInboxResult(inbox, request.id, response, inbox)
+  const [item] = captured.items
+  assert.deepEqual(item.openingRequest, request)
+  assert.equal(capturedBrief(item).body, response.brief)
+  assert.equal(captured.queue[0].body, response.text)
+  const history = conversationEntries(item, captured.queue, [])
+  assert.deepEqual(history.find(({ type }) => type === "opening-request").value, request)
+  assert.ok(!history.some(({ type }) => type === "source"))
+  assert.equal(pendingContextReply(item), undefined)
+  assert.deepEqual(ingest(captured, [item]).items[0].openingRequest, request)
+
+  const fallback = applyInboxResult(inbox, request.id, { ...response, operation: "add_task" }, inbox, { composed: false }).items[0]
+  assert.equal(fallback.openingRequest, undefined)
+  assert.equal(fallback.messages[0].author, "You")
+})
+
+test("legacy captures recover an exact linked request from the original inbox without rewriting storage", () => {
+  const { item } = addManual(empty, { title: "Gate repair", body: "Adjust the lower hinge." }, "coop")
+  const request = { id: "request", date: new Date(Date.parse(item.messages[0].date) - 1000).toISOString(),
+    body: "Can you fix the gate?", itemId: item.id, answerAt: item.messages[0].date, answer: "I’ll find a worker." }
+  const later = { ...request, id: "moved", answerAt: new Date(Date.parse(request.answerAt) + 10000).toISOString(), body: "Move this to the workshop." }
+  const [projected] = recoverOpeningRequests([item], [{ items: [], inboxMessages: [request, later] }])
+  assert.equal(projected.openingRequest.body, request.body)
+  assert.equal(capturedBrief(projected).author, "coop")
+  assert.equal(item.messages[0].author, "You")
+  assert.equal(item.openingRequest, undefined)
+  assert.equal(recoverOpeningRequests([item], [{ items: [], inboxMessages: [later] }])[0], item)
+  assert.equal(recoverOpeningRequests([item], [{ items: [], inboxMessages: [request, { ...request, id: "ambiguous" }] }])[0], item)
+})
+
 test("folder paths distinguish equally named subfolders and retain roots without parent IDs", () => {
   const folders = [{ id: "work", name: "Work" }, { id: "home", name: "Home" },
     { id: "work-reviews", name: "Reviews", parentId: "work" }, { id: "home-reviews", name: "Reviews", parentId: "home" }]
   assert.deepEqual(folderPaths(folders).map(({ path, depth }) => [path, depth]), [
     ["Work", 0], ["Work / Reviews", 1], ["Home", 0], ["Home / Reviews", 1],
   ])
+})
+
+test("a folder scope includes its own items and all descendants once", () => {
+  const folders = [
+    { id: "development", name: "Development" },
+    { id: "coop", name: "Coop", parentId: "development" },
+    { id: "inbox", name: "Inbox", parentId: "coop" },
+    { id: "navigation", name: "Navigation", parentId: "inbox" },
+    { id: "personal", name: "Personal" },
+    { id: "personal-coop", name: "Coop", parentId: "personal" },
+  ]
+  const items = [{ id: "unfiled" }, ...folders.map(({ id }) => ({ id, folderId: id }))]
+  const itemsIn = (folderId) => {
+    const ids = folderSubtreeIds(folders, folderId)
+    return items.filter((item) => ids.has(item.folderId)).map(({ id }) => id)
+  }
+  assert.deepEqual(itemsIn("development"), ["development", "coop", "inbox", "navigation"])
+  assert.deepEqual(itemsIn("coop"), ["coop", "inbox", "navigation"])
+  assert.deepEqual(itemsIn("navigation"), ["navigation"])
+})
+
+test("moving folders under Clients preserves their subtree and rejects invalid parents", () => {
+  const items = [{ id: "brief", folderId: "studio" }, { id: "references", folderId: "album" }, { id: "files", folderId: "shared" }]
+  const queue = [{ id: "review", itemId: "files" }]
+  let data = { items, queue, folders: [
+    { id: "clients", name: "Clients" }, { id: "studio", name: "Studio", color: "#79c79b" }, { id: "shared", name: "Shared" },
+    { id: "album", name: "Album", parentId: "studio" }, { id: "other-shared", name: "shared", parentId: "studio" },
+  ] }
+  const inbox = { get: () => data, save: (next) => { data = next } }
+  saveFolder(inbox, "studio", { parentId: "clients" })
+  saveFolder(inbox, "shared", { parentId: "clients" })
+  assert.deepEqual(folderPaths(data.folders).map(({ path }) => path), [
+    "Clients", "Clients / Studio", "Clients / Studio / Album", "Clients / Studio / shared", "Clients / Shared",
+  ])
+  assert.equal(data.items, items)
+  assert.equal(data.queue, queue)
+  assert.equal(data.folders.find(({ id }) => id === "studio").color, "#79c79b")
+  const saved = data
+  assert.throws(() => saveFolder(inbox, "clients", { parentId: "album" }), /outside this folder/)
+  assert.throws(() => saveFolder(inbox, "shared", { parentId: "shared" }), /outside this folder/)
+  assert.throws(() => saveFolder(inbox, "shared", { parentId: "studio" }), /already has that name here/)
+  assert.throws(() => saveFolder(inbox, "shared", { parentId: "missing" }), /folder in this inbox/)
+  assert.equal(data, saved)
+  assert.equal(saveFolder(inbox, "shared", { name: "Resources" }).parentId, "clients")
+  assert.equal(saveFolder(inbox, "shared", { parentId: null }).parentId, undefined)
+})
+
+test("manual item moves file a Development inbox item in Personal and keep its work attached", () => {
+  let data = { ...empty, folders: [{ id: "personal-development", name: "Development" }] }
+  const inboxes = openInboxes({ get: () => data, save: (next) => { data = next } })
+  const personal = inboxes.get()
+  const development = inboxes.get(inboxes.create("Development").id)
+  const item = { ...first, replies: [{ id: "note", body: "Keep this note." }] }
+  const action = { id: "queued", itemId: item.id, status: "ready" }
+  development.save({ ...development.get(), items: [item], queue: [action], inboxMessages: [{ id: "capture", itemId: item.id }] })
+
+  const location = inboxes.move(development, item.id, "personal", "personal-development")
+  assert.deepEqual(location, { id: item.id, inboxId: "personal", folderId: "personal-development" })
+  assert.deepEqual(development.get().items, [])
+  assert.deepEqual(development.get().queue, [])
+  assert.deepEqual(development.get().movedItems, [location])
+  assert.equal(development.get().inboxMessages[0].itemFolderId, "personal-development")
+  const moved = personal.get().items[0]
+  assert.equal(moved.folderId, "personal-development")
+  assert.equal(moved.folderOverride, true)
+  assert.deepEqual(moved.replies, item.replies)
+  assert.deepEqual(personal.get().queue, [action])
+  assert.equal(moved.activity[0].text, "Moved from Development to Personal / Development by you")
+
+  inboxes.move(personal, item.id, "personal", null)
+  assert.equal(personal.get().items[0].folderId, null)
+  assert.deepEqual(personal.get().queue, [action])
 })
 
 test("cross-inbox moves retain history and prevent a source scan from recreating the item", () => {
@@ -251,13 +414,14 @@ test("cross-inbox moves retain history and prevent a source scan from recreating
   assert.throws(() => inboxes.transfer("personal", source, item.id, target.id, "missing"), /folder in this inbox/)
   assert.throws(() => inboxes.transfer("personal", { ...source, queue: [{ itemId: item.id, status: "claimed" }] }, item.id, target.id, null), /work in progress/)
 
-  assert.deepEqual(inboxes.transfer("personal", source, item.id, target.id, "tools"), { id: item.id, inboxId: target.id, folderId: "tools" })
+  assert.deepEqual(inboxes.transfer("personal", source, item.id, target.id, "tools", { replyId: "source-reply" }), { id: item.id, inboxId: target.id, folderId: "tools" })
   assert.deepEqual(personal.get().queue, [])
   assert.equal(ingest(personal.get(), [first]).items.length, 0)
   const moved = workshop.get().items[0]
   assert.equal(moved.folderId, "tools")
   assert.equal(moved.folderOverride, true)
   assert.deepEqual(moved.replies, item.replies)
+  assert.equal(moved.activity[0].replyId, "source-reply")
   assert.deepEqual(workshop.get().queue, source.queue)
 
   inboxes.remove(target.id)
@@ -386,6 +550,23 @@ test("an unresolved reply reopens the case and only newer source evidence can cl
   const reviewed = ingest(noted, [{ ...first, messages: [confirmed], resolution: { ...resolution, messageId: confirmed.id }, reviewReplyId: reply.id }])
   assert.equal(reviewed.items[0].closedBy, "source")
   assert.equal(reviewed.items[0].replies[0].unresolved, true)
+})
+
+test("dismissing a reply review keeps the message and rejects work on the dismissed review", () => {
+  const initial = ingest(empty, [first])
+  const noted = addContextReply(initial, initial.items[0], { body: "Actually, undo that" })
+  const original = noted.items[0]
+  const reply = pendingContextReply(original)
+  assert.throws(() => dismissContextReview(original, "a-different-reply"), /latest reply changed/)
+  const dismissed = dismissContextReview(original, reply.id)
+  assert.equal(pendingContextReply(dismissed), undefined)
+  assert.equal(dismissed.replies.at(-1).body, reply.body)
+  assert.equal(dismissed.activity[0].replyId, reply.id)
+  assert.equal(dismissed.closedAt, original.closedAt)
+  assert.equal(dismissContextReview(dismissed, reply.id), dismissed)
+  assert.throws(() => ingest({ ...noted, items: [dismissed] }, [{ ...first, reviewReplyId: reply.id, reviewResponse: "I made the change." }]), /dismissed this reply review/)
+  const newer = addContextReply({ ...noted, items: [dismissed] }, dismissed, { body: "I have a different request." })
+  assert.equal(pendingContextReply(newer.items[0]).body, "I have a different request.")
 })
 
 test("a captured note is enriched once while preserving the user's text and triage", () => {
@@ -588,6 +769,43 @@ test("the coordinator can edit and complete local tasks, record activity, and cl
   assert.equal(state.items[1].closedAt, null)
 })
 
+test("the item timeline shows one timestamp per consecutive minute across replies and their effects", () => {
+  const entry = (type, time, effects) => ({ type, at: "2026-12-05T" + time + "Z", effects })
+  const [message, reply, nextMinute, repeated] = groupTimelineTimes([
+    entry("reply", "18:15:05"),
+    entry("agent-reply", "18:15:32", [entry("proposal", "18:15:34"), entry("activity", "18:16:00")]),
+    entry("reply", "18:16:01"),
+    entry("agent-reply", "18:16:02"),
+  ])
+  assert.equal(message.showTime, true)
+  assert.equal(reply.showTime, false)
+  assert.equal(reply.effects[0].showTime, false)
+  assert.equal(nextMinute.showTime, true)
+  assert.equal(repeated.showTime, false)
+})
+
+test("closing an email without replying still confirms in Coop and cancels the queued email", () => {
+  const initial = ingest(empty, [first])
+  const [original] = initial.items
+  const draft = pendingRecommendations(original, []).find(({ kind }) => kind === "reply")
+  const queued = makeAction(original, { recommendationId: draft.id, basis: draft.basis, body: draft.body })
+  const state = addContextReply({ ...initial, queue: [queued] }, original, { body: "Close this off without a reply." }, { coordinator: true })
+  const [item] = state.items
+  const messageId = item.replies.at(-1).id
+  const respond = (operation, reply) => applyCoordinatorResult(state, item, messageId, [], { operation, reply })
+  assert.throws(() => respond("reply", ""), /Coordinator response/)
+  const closed = respond("mark_item_done", "")
+  const [updated] = closed.items
+  assert.ok(updated.closedAt)
+  assert.equal(updated.replies.at(-1).agentReply, "Marked done.")
+  assert.equal(pendingContextReply(updated), undefined)
+  assert.equal(closed.queue[0].status, "cancelled")
+  const timeline = groupReplyEffects(conversationEntries(updated, closed.queue, []))
+  const confirmation = timeline.find(({ type }) => type === "agent-reply")
+  assert.equal(confirmation.value.agentReply, "Marked done.")
+  assert.ok(confirmation.effects.some(({ type, value }) => type === "activity" && value === "Marked done by coop"))
+})
+
 test("source reviews use the inbox's enabled sources and keep the latest request for a review worker", () => {
   const initial = ingest(empty, [first])
   const sourceCoverage = { outlook: { enabled: true, advice: "Use the fixture browser profile." }, gmail: { enabled: false, advice: "Do not include this." } }
@@ -705,30 +923,4 @@ test("named inboxes isolate work and orchestrators while preserving shared conne
     store.close()
     rmSync(folder, { recursive: true, force: true })
   }
-})
-
-test("moving folders under Clients preserves their subtree and rejects invalid parents", () => {
-  const items = [{ id: "brief", folderId: "studio" }, { id: "references", folderId: "album" }, { id: "files", folderId: "shared" }]
-  const queue = [{ id: "review", itemId: "files" }]
-  let data = { items, queue, folders: [
-    { id: "clients", name: "Clients" }, { id: "studio", name: "Studio", color: "#79c79b" }, { id: "shared", name: "Shared" },
-    { id: "album", name: "Album", parentId: "studio" }, { id: "other-shared", name: "shared", parentId: "studio" },
-  ] }
-  const inbox = { get: () => data, save: (next) => { data = next } }
-  saveFolder(inbox, "studio", { parentId: "clients" })
-  saveFolder(inbox, "shared", { parentId: "clients" })
-  assert.deepEqual(folderPaths(data.folders).map(({ path }) => path), [
-    "Clients", "Clients / Studio", "Clients / Studio / Album", "Clients / Studio / shared", "Clients / Shared",
-  ])
-  assert.equal(data.items, items)
-  assert.equal(data.queue, queue)
-  assert.equal(data.folders.find(({ id }) => id === "studio").color, "#79c79b")
-  const saved = data
-  assert.throws(() => saveFolder(inbox, "clients", { parentId: "album" }), /outside this folder/)
-  assert.throws(() => saveFolder(inbox, "shared", { parentId: "shared" }), /outside this folder/)
-  assert.throws(() => saveFolder(inbox, "shared", { parentId: "studio" }), /already has that name here/)
-  assert.throws(() => saveFolder(inbox, "shared", { parentId: "missing" }), /folder in this inbox/)
-  assert.equal(data, saved)
-  assert.equal(saveFolder(inbox, "shared", { name: "Resources" }).parentId, "clients")
-  assert.equal(saveFolder(inbox, "shared", { parentId: null }).parentId, undefined)
 })

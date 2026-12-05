@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { actionRecommendationId, hasItemActions, isCurrentAction, isUpcomingTask, itemDeadline, itemRecommendations, needsDelegationReview, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
+import { actionRecommendationId, hasItemActions, isCurrentAction, isUpcomingTask, itemDeadline, itemRecommendations, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
 import { proposalVersions, reviewHistory } from "../shared/conversation.js"
 import { followUpStillOpen, nextFollowUp } from "../shared/follow-ups.js"
 
@@ -55,8 +55,8 @@ function validateSchedule(input) {
   return { time, timeZone, through }
 }
 
-export function event(item, message) {
-  item.activity = [{ id: randomUUID(), date: now(), text: message }, ...(item.activity || [])]
+export function event(item, message, replyId) {
+  item.activity = [{ id: randomUUID(), date: now(), text: message, ...(replyId && { replyId }) }, ...(item.activity || [])]
 }
 
 export function recordReview(scans, type, summary) {
@@ -247,6 +247,16 @@ export function addContextReply(state, item, input, { coordinator = false } = {}
     guidance: note ? replaceGuidance(guidance, note) : guidance }
 }
 
+export function dismissContextReview(item, replyId) {
+  const latest = item.replies?.at(-1)
+  requireValue(latest && latest.id === replyId, "The latest reply changed. Review it before dismissing it.")
+  if (item.reviewedReplyId === replyId) return item
+  const updated = { ...item, reviewedReplyId: replyId }
+  event(updated, "Reply review dismissed by you", replyId)
+  updated.replies = item.replies.map((reply) => reply === latest ? { ...reply, reviewDismissedAt: updated.activity[0].date } : reply)
+  return updated
+}
+
 export function ingest(state, rawItems) {
   const incoming = list(rawItems, 200, "Items").map(validate)
   requireValue(new Set(incoming.map(({ id }) => id)).size === incoming.length, "Each case ID can appear once per batch.")
@@ -262,6 +272,7 @@ export function ingest(state, rawItems) {
     const awaitingReview = previous && pendingContextReply(previous)
     if (awaitingReview || reviewReplyId != null || reviewResponse != null) {
       requireValue(latestReply && latestReply.id === reviewReplyId, "Review the latest reply from the user before updating this item.")
+      requireValue(!latestReply.reviewDismissedAt, "The user dismissed this reply review.")
     }
     const agentReply = text(reviewResponse, 4000, "Review response", true)
     const reviewedReplyId = reviewReplyId ?? previous?.reviewedReplyId
@@ -309,6 +320,7 @@ export function ingest(state, rawItems) {
       closureSourceDate: resolvedAtSource ? proof.date : reopened ? null : previous?.closureSourceDate || null,
       activity: previous?.activity || [], result: previous?.result || "",
       overrides: previous?.overrides || {}, replies, reviewedReplyId,
+      openingRequest: previous?.openingRequest,
       taskEdits: previous?.taskEdits,
       dismissedDrafts: previous?.dismissedDrafts,
       dismissedTasks: previous?.dismissedTasks,
@@ -337,7 +349,9 @@ export function ingest(state, rawItems) {
   return { ...state, items: [...items.values()], queue, updated }
 }
 
-export function addManual(state, input, actor = "you") {
+const openingRequest = ({ id, date, body, attachments }) => ({ id, date, body, ...(attachments?.length && { attachments }) })
+
+export function addManual(state, input, actor = "you", request) {
   const id = "manual:" + randomUUID()
   const captured = input.text != null
   const body = captured ? text(input.text, 3000, "Item text") : input.body || ""
@@ -348,20 +362,48 @@ export function addManual(state, input, actor = "you") {
     id, source: "manual", title, theme: input.theme, folderId: input.folderId,
     disposition: "Must act", priority: input.priority || "normal", due: input.due,
     summary: captured ? "" : input.body, proposal: input.proposal, recommendations: input.recommendations,
-    messages: [{ id, author: "You", body, date }],
+    messages: [{ id, author: request ? "coop" : "You", body, date }],
   }])
   const item = next.items.at(-1)
+  if (request) item.openingRequest = openingRequest(request)
   item.activity = []
   event(item, `Added by ${actor}`)
   if (captured) item.enrichment = { requestedAt: date, completedAt: null }
   return { state: next, item }
 }
 
-export function addManualTask(state, { title, taskTitle, body, folderId }, actor) {
-  const result = addManual(state, { title, body, folderId,
-    recommendations: [{ id: "task", kind: "task", title: taskTitle || title, body: body || taskTitle || title }] }, actor)
+export function addManualTask(state, { title, taskTitle, body, brief, folderId }, actor, request) {
+  const result = addManual(state, { title, body: brief || body, folderId,
+    recommendations: [{ id: "task", kind: "task", title: taskTitle || title, body: body || taskTitle || title }] }, actor, request)
   result.item.folderOverride = true
   return result
+}
+
+export function recoverOpeningRequests(items, states) {
+  const legacy = items.filter((item) => item.source === "manual" && !item.openingRequest && item.activity?.some(({ text }) => text === "Added by coop"))
+  if (!legacy.length) return items
+  const byItem = new Map(legacy.map(({ id }) => [id, []]))
+  for (const state of states) {
+    for (const message of state.inboxMessages ?? []) {
+      if (message.answer !== "Added the task to your inbox.") byItem.get(message.itemId)?.push([message, message.answerAt])
+    }
+    for (const source of state.items) {
+      for (const reply of source.replies ?? []) byItem.get(reply.createdItem?.id)?.push([reply, reply.agentReplyAt])
+    }
+  }
+  return items.map((item) => {
+    const candidates = byItem.get(item.id)
+    if (!candidates?.length) return item
+    const brief = item.messages.find(({ id }) => id === item.id)
+    if (!brief) return item
+    // A creation links the destination ID and records the answer in the same turn as the brief.
+    const createdAt = Date.parse(brief.date)
+    const matched = candidates.filter(([request, answerAt]) => request.date <= brief.date &&
+      Date.parse(answerAt) >= createdAt && Date.parse(answerAt) - createdAt <= 1000)
+    if (matched.length !== 1) return item
+    return { ...item, openingRequest: openingRequest(matched[0][0]),
+      messages: item.messages.map((message) => message === brief ? { ...message, author: "coop" } : message) }
+  })
 }
 
 export function enrichmentWork(state) {
@@ -474,14 +516,27 @@ export function resolveDelegationReview(state, item, actionId, status, actor = "
   requireValue(status === "reviewed" || status === "dismissed", "Choose how to close the review.")
   const action = state.queue.find((entry) => entry.id === actionId && entry.itemId === item.id)
   if (action?.delegation?.review?.status === status) return state
-  requireValue(!item.closedAt && needsDelegationReview(action), "This run review is no longer open.")
+  requireValue(!item.closedAt && needsDelegationReview(action), "This output review is no longer open.")
   const updated = { ...item }
-  event(updated, `${status === "reviewed" ? "Run reviewed" : "Run review dismissed"} by ${actor}: ${action.title || "Agent task"}`)
-  const review = { status, at: updated.activity[0].date, actor }
+  event(updated, `${status === "reviewed" ? "Output reviewed" : "Output review dismissed"} by ${actor}: ${action.title || "Agent task"}`)
+  const review = { status, at: updated.activity[0].date, actor, subject: "output" }
   return { ...state,
     items: state.items.map((entry) => entry.id === item.id ? updated : entry),
     queue: state.queue.map((entry) => entry === action ? { ...action, delegation: { ...action.delegation, review } } : entry),
   }
+}
+
+export function resolveDeployment(state, item, actionId, status, actor = "you") {
+  requireValue(status === "done" || status === "dismissed", "Choose how to close the deployment task.")
+  const action = state.queue.find((entry) => entry.id === actionId && entry.itemId === item.id)
+  const release = action?.delegation?.release
+  if (release?.resolution?.status === status) return state
+  requireValue(!item.closedAt && needsDeployment(action) && !release.deploying, "This deployment task is no longer open.")
+  const updated = { ...item }
+  event(updated, `Deployment ${status === "done" ? "marked done" : "dismissed"} by ${actor}: ${action.title || "Agent task"}`)
+  const resolution = { status, actor, at: updated.activity[0].date }
+  return { ...state, items: state.items.map((entry) => entry === item ? updated : entry),
+    queue: state.queue.map((entry) => entry === action ? { ...action, delegation: { ...action.delegation, release: { ...release, resolution } } } : entry) }
 }
 
 export function finishManually(action, label) {

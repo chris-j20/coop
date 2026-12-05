@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { constants, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { open, readdir, realpath } from "node:fs/promises"
 import { join } from "node:path"
 import { attachmentImages, attachmentLimits, maxAttachmentBytes, maxAttachments, maxMessageAttachmentBytes } from "../shared/attachments.js"
 import { requireValue } from "./digest.js"
@@ -48,6 +49,41 @@ export function saveAttachments(directory, entries) {
       renameSync(temporary, destination)
     } finally { rmSync(temporary, { force: true }) }
   }
+}
+
+export async function saveRunAttachments(directory, output) {
+  if (await realpath(output) !== output) return { files: [], skipped: 1 }
+  const entries = await readdir(output, { withFileTypes: true })
+  const uploads = []
+  let total = 0
+  let skipped = 0
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue
+    if (!entry.isFile() || uploads.length >= maxAttachments) {
+      skipped++
+      continue
+    }
+    try {
+      const handle = await open(join(output, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      try {
+        const stat = await handle.stat()
+        if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > maxAttachmentBytes || total + stat.size > maxMessageAttachmentBytes) {
+          skipped++
+          continue
+        }
+        const { buffer, bytesRead } = await handle.read(Buffer.alloc(stat.size + 1))
+        if (bytesRead !== stat.size) {
+          skipped++
+          continue
+        }
+        uploads.push({ name: entry.name, data: buffer.subarray(0, bytesRead).toString("base64") })
+        total += bytesRead
+      } finally { await handle.close() }
+    } catch { skipped++ }
+  }
+  const files = parseAttachments(uploads)
+  saveAttachments(directory, files)
+  return { files: files.map(({ meta }) => meta), skipped }
 }
 
 export function serveAttachment(directory, req, res, next) {

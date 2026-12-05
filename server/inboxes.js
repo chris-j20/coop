@@ -32,13 +32,14 @@ export function openInboxes(store) {
     if (id === personal.id) return {
       info: primary(),
       get() {
-        const { inboxes, deletedInboxes, connections, agentsPaused, personalName, personalColor, ...state } = store.get()
+        const { inboxes, deletedInboxes, connections, agentsPaused, automaticTailnetRelease, personalName, personalColor, ...state } = store.get()
         return state
       },
       save(state, message) {
-        const { inboxes, deletedInboxes, connections, agentsPaused, personalName, personalColor } = store.get()
+        const { inboxes, deletedInboxes, connections, agentsPaused, automaticTailnetRelease, personalName, personalColor } = store.get()
         store.save({ ...state, ...(inboxes && { inboxes }), ...(deletedInboxes && { deletedInboxes }), ...(connections && { connections }),
-          ...(agentsPaused != null && { agentsPaused }), ...(personalName && { personalName }), ...(personalColor && { personalColor }) }, message)
+          ...(agentsPaused != null && { agentsPaused }), ...(automaticTailnetRelease != null && { automaticTailnetRelease }),
+          ...(personalName && { personalName }), ...(personalColor && { personalColor }) }, message)
         return state
       },
     }
