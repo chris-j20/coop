@@ -1,9 +1,26 @@
 import { randomUUID } from "node:crypto"
-import { collectionColor, event, folderIdFor, now, requireValue, text } from "./digest.js"
+import { folderSubtreeIds } from "../shared/folders.js"
+import { collectionColor, event, folderIdFor, moveItem, now, requireValue, text } from "./digest.js"
 import { emptyDigest } from "./store.js"
 
 const personal = { id: "personal", name: "Personal" }
 const info = ({ id, name, color }) => ({ id, name, ...(color && { color }) })
+
+export function saveFolder(inbox, id, input) {
+  const state = inbox.get()
+  const folders = state.folders ?? []
+  if (id) folderIdFor(state, id)
+  const { parentId: previousParent, color: previousColor, ...previous } = folders.find((folder) => folder.id === id) ?? {}
+  const name = text(input.name ?? previous.name, 60, "Folder name")
+  const parentId = input.parentId === undefined ? previousParent ?? null : folderIdFor(state, input.parentId)
+  requireValue(!id || parentId === null || !folderSubtreeIds(folders, id).has(parentId), "Choose a parent outside this folder and its subfolders.")
+  requireValue(!folders.some((folder) => folder.id !== id && (folder.parentId ?? null) === parentId && folder.name.toLowerCase() === name.toLowerCase()), "A folder already has that name here.")
+  const color = input.color === undefined ? previousColor : collectionColor(input.color)
+  const folder = { ...previous, id: id ?? randomUUID(), name, ...(parentId && { parentId }), ...(color && { color }) }
+  const next = id ? folders.map((entry) => entry.id === id ? folder : entry) : [...folders, folder]
+  inbox.save({ ...state, folders: next }, id ? "Update folder" : "Create folder")
+  return folder
+}
 
 export function openInboxes(store) {
   const additional = () => store.get().inboxes || []
@@ -85,7 +102,7 @@ export function openInboxes(store) {
     store.save({ ...store.get(), ...updates.get(personal.id), inboxes }, message)
   }
 
-  function transfer(sourceId, sourceState, itemId, destinationId, folderId) {
+  function transfer(sourceId, sourceState, itemId, destinationId, folderId, { actor = "coop", replyId } = {}) {
     requireValue(typeof destinationId === "string" && destinationId, "Choose another inbox.")
     const destination = get(destinationId)
     requireValue(destination && destinationId !== sourceId, "Choose another inbox.")
@@ -100,7 +117,7 @@ export function openInboxes(store) {
     const location = { id: itemId, inboxId: destinationId, folderId, ...(item.closedAt && { closed: true }) }
     const moved = { ...item, folderId, folderOverride: true }
     const folder = destinationState.folders?.find(({ id }) => id === folderId)
-    event(moved, `Moved from ${get(sourceId).info.name} to ${destination.info.name}${folder ? ` / ${folder.name}` : ""} by coop`)
+    event(moved, `Moved from ${get(sourceId).info.name} to ${destination.info.name}${folder ? ` / ${folder.name}` : ""} by ${actor}`, replyId)
     const source = { ...sourceState, items: sourceState.items.filter((entry) => entry.id !== itemId),
       queue: sourceState.queue.filter((entry) => entry.itemId !== itemId), movedItems: [...(sourceState.movedItems ?? []), location],
       ...(sourceState.inboxMessages && { inboxMessages: sourceState.inboxMessages.map((entry) => entry.itemId === itemId
@@ -111,5 +128,15 @@ export function openInboxes(store) {
     return location
   }
 
-  return { get, list, listDeleted: () => deleted().map(info), create, update, remove, restore, saveStates, transfer }
+  function move(source, itemId, destinationId, folderId) {
+    const state = source.get()
+    if (source.info.id !== destinationId) return transfer(source.info.id, state, itemId, destinationId, folderId, { actor: "you" })
+    const current = state.items.find(({ id }) => id === itemId)
+    requireValue(current, "That item is no longer in this inbox.")
+    const item = moveItem(state, current, folderId)
+    source.save({ ...state, items: state.items.map((entry) => entry.id === itemId ? item : entry) }, "Move item within inbox")
+    return { id: itemId, inboxId: destinationId, folderId, ...(item.closedAt && { closed: true }) }
+  }
+
+  return { get, list, listDeleted: () => deleted().map(info), create, update, remove, restore, saveStates, transfer, move }
 }

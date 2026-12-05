@@ -7,16 +7,17 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { openStore } from "./store.js"
 import { parseAttachments, saveAttachments, serveAttachment } from "./attachments.js"
-import { openInboxes } from "./inboxes.js"
+import { openInboxes, saveFolder } from "./inboxes.js"
 import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
 import { applyCoordinatorResult, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator } from "./coordinator.js"
 import { delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
-import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, collectionColor, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, requireValue, resolveDelegationReview, reviewSources, scheduleTask, text } from "./digest.js"
+import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, requireValue, resolveDelegationReview, reviewSources, scheduleTask, text } from "./digest.js"
 import { demo } from "./demo.js"
 import { agentProviders } from "../shared/agents.js"
 import { actionRecommendationId, isActiveAction, isCurrentAction, isUpcomingTask, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { folderPaths } from "../shared/folders.js"
+import { inboxRoute } from "../shared/routes.js"
 
 const args = new Set(process.argv.slice(2))
 const demoMode = args.has("--demo")
@@ -119,20 +120,6 @@ function requestScan(inbox, state, type = "requested") {
 }
 
 api.get("/state", (req, res) => res.json(status(req.inbox)))
-
-function saveFolder(inbox, id, input) {
-  const state = inbox.get()
-  const folders = state.folders ?? []
-  if (id) folderIdFor(state, id)
-  const previous = folders.find((folder) => folder.id === id)
-  const name = text(input.name ?? previous?.name, 60, "Folder name")
-  const parentId = previous ? previous.parentId ?? null : folderIdFor(state, input.parentId ?? null)
-  requireValue(!folders.some((folder) => folder.id !== id && (folder.parentId ?? null) === parentId && folder.name.toLowerCase() === name.toLowerCase()), "A folder already has that name here.")
-  const color = input.color === undefined ? previous?.color : collectionColor(input.color)
-  const folder = { id: id ?? randomUUID(), name, ...(parentId && { parentId }), ...(color && { color }) }
-  inbox.save({ ...state, folders: id ? folders.map((entry) => entry.id === id ? folder : entry) : [...folders, folder] }, id ? "Update folder" : "Create folder")
-  return folder
-}
 
 api.post("/folders", (req, res) => res.status(201).json(saveFolder(req.inbox, null, req.body ?? {})))
 api.patch("/folders/:id", (req, res) => res.json(saveFolder(req.inbox, req.params.id, req.body ?? {})))
@@ -438,6 +425,12 @@ api.post("/items/:id/replies", async (req, res) => {
   res.status(201).json({ id: req.params.id, closed: Boolean(getItem(recorded, item.id).closedAt) })
 })
 
+api.post("/items/:id/move", (req, res) => {
+  requireValue(coordinatorRuns.get(req.inbox.info.id)?.itemId !== req.params.id, "This item has work in progress.")
+  const { inboxId, folderId } = req.body ?? {}
+  res.json(inboxes.move(req.inbox, req.params.id, inboxId, folderId))
+})
+
 api.patch("/items/:id", (req, res) => {
   const state = req.inbox.get()
   const current = getItem(state, req.params.id)
@@ -680,8 +673,9 @@ if (dev) {
   const vite = await createViteServer({ root, server: { middlewareMode: true, hmr: { server }, allowedHosts: [...tailnetHosts] } })
   app.use(vite.middlewares)
 } else {
-  app.use(express.static(join(root, "dist"), { dotfiles: "deny" }))
-  app.get("/", (_, res) => res.sendFile(join(root, "dist", "index.html")))
+  const dist = join(root, "dist")
+  app.use(express.static(dist, { dotfiles: "deny" }))
+  app.get(["/", inboxRoute], (_, res) => res.sendFile("index.html", { root: dist }))
 }
 
 app.use((error, req, res, next) => {

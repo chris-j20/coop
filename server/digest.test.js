@@ -11,7 +11,7 @@ import { applyInboxResult, inboxPrompt } from "./inbox-coordinator.js"
 import { conversationEntries } from "../shared/conversation.js"
 import { nextFollowUp } from "../shared/follow-ups.js"
 import { openStore } from "./store.js"
-import { openInboxes } from "./inboxes.js"
+import { openInboxes, saveFolder } from "./inboxes.js"
 import { folderPaths } from "../shared/folders.js"
 import { parseAttachments } from "./attachments.js"
 
@@ -705,4 +705,30 @@ test("named inboxes isolate work and orchestrators while preserving shared conne
     store.close()
     rmSync(folder, { recursive: true, force: true })
   }
+})
+
+test("moving folders under Clients preserves their subtree and rejects invalid parents", () => {
+  const items = [{ id: "brief", folderId: "studio" }, { id: "references", folderId: "album" }, { id: "files", folderId: "shared" }]
+  const queue = [{ id: "review", itemId: "files" }]
+  let data = { items, queue, folders: [
+    { id: "clients", name: "Clients" }, { id: "studio", name: "Studio", color: "#79c79b" }, { id: "shared", name: "Shared" },
+    { id: "album", name: "Album", parentId: "studio" }, { id: "other-shared", name: "shared", parentId: "studio" },
+  ] }
+  const inbox = { get: () => data, save: (next) => { data = next } }
+  saveFolder(inbox, "studio", { parentId: "clients" })
+  saveFolder(inbox, "shared", { parentId: "clients" })
+  assert.deepEqual(folderPaths(data.folders).map(({ path }) => path), [
+    "Clients", "Clients / Studio", "Clients / Studio / Album", "Clients / Studio / shared", "Clients / Shared",
+  ])
+  assert.equal(data.items, items)
+  assert.equal(data.queue, queue)
+  assert.equal(data.folders.find(({ id }) => id === "studio").color, "#79c79b")
+  const saved = data
+  assert.throws(() => saveFolder(inbox, "clients", { parentId: "album" }), /outside this folder/)
+  assert.throws(() => saveFolder(inbox, "shared", { parentId: "shared" }), /outside this folder/)
+  assert.throws(() => saveFolder(inbox, "shared", { parentId: "studio" }), /already has that name here/)
+  assert.throws(() => saveFolder(inbox, "shared", { parentId: "missing" }), /folder in this inbox/)
+  assert.equal(data, saved)
+  assert.equal(saveFolder(inbox, "shared", { name: "Resources" }).parentId, "clients")
+  assert.equal(saveFolder(inbox, "shared", { parentId: null }).parentId, undefined)
 })
