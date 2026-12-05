@@ -44,18 +44,28 @@ test("activate a tested bundle, roll back on mismatch, and retry the same handof
     await writeFile(staging.receipt, '{"scope":"frontend","tests":"failed"}')
     await assert.rejects(release.handoff(id), /tested frontend/)
     await writeFile(staging.receipt, '{"scope":"frontend","tests":"passed"}')
+    const installedPage = page("new") + '<link rel="manifest" href="/manifest.webmanifest">'
+    await writeFile(join(staging.build, "index.html"), installedPage)
+    await assert.rejects(release.handoff(id), /missing Coop app install assets/)
+    const installAssets = ["manifest.webmanifest", "coop-192.png", "coop-512.png"]
+    for (const name of installAssets) await writeFile(join(staging.build, name), name)
     const handoff = { ...await release.handoff(id), url: release.tailnet }
 
     await assert.rejects(release.activate(id, handoff), /does not match/)
     assert.equal(await readFile(join(dist, "index.html"), "utf8"), page("old"))
     await assert.rejects(readFile(join(dist, "assets/new.js")), { code: "ENOENT" })
+    await assert.rejects(readFile(join(dist, "manifest.webmanifest")), { code: "ENOENT" })
     stale = false
     const done = await release.activate(id, handoff)
     assert.equal(done.buildHash, handoff.buildHash)
     assert.ok(done.verifiedAt)
-    assert.equal(await readFile(join(dist, "index.html"), "utf8"), page("new"))
+    assert.equal(await readFile(join(dist, "index.html"), "utf8"), installedPage)
     assert.equal(await readFile(join(dist, "assets/old.js"), "utf8"), "old client")
     assert.ok(reads.some(([origin, path]) => origin === "https:" && path === "assets/new.js"))
+    for (const name of installAssets) {
+      assert.equal(await readFile(join(dist, name), "utf8"), name)
+      assert.ok(reads.some(([origin, path]) => origin === "https:" && path === name))
+    }
 
     await writeFile(join(staging.build, "assets/new.js"), "edited after approval")
     await assert.rejects(release.activate(id, handoff), /changed after the handoff/)

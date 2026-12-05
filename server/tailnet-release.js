@@ -5,7 +5,9 @@ import { dirname, join, resolve } from "node:path"
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex")
 const assetName = /^(?:assets|source-icons)\/[\w.-]+\.(?:js|css|woff2?|png|ico|svg|jpe?g|webp|gif)$/i
-const staticPath = (path) => path === "index.html" || path === "coop.svg" || assetName.test(path)
+const appManifest = "manifest.webmanifest"
+const installAssets = [appManifest, "coop-192.png", "coop-512.png"]
+const staticPath = (path) => path === "index.html" || path === "coop.svg" || installAssets.includes(path) || assetName.test(path)
 
 export function explicitlyRequestsTailnetRelease(request) {
   const words = typeof request === "string" ? request.trim() : ""
@@ -92,6 +94,10 @@ function manifest(files) {
   const assets = [...new Set(Array.from(index.matchAll(/(?:src|href)=["']\/(assets\/[^"']+)["']/g), (match) => match[1]))].sort()
   if (!assets.some((asset) => asset.endsWith(".js")) || assets.some((asset) => !files.has(asset))) {
     throw new Error("The staged Coop page points to missing frontend assets.")
+  }
+  if (files.has(appManifest) || index.includes("/" + appManifest)) {
+    if (installAssets.some((asset) => !files.has(asset))) throw new Error("The staged build is missing Coop app install assets.")
+    assets.push(...installAssets)
   }
   const expected = Object.fromEntries(["index.html", ...assets].map((name) => [name, hash(files.get(name))]))
   const buildHash = hash(JSON.stringify([...files].sort(([a], [b]) => a.localeCompare(b)).map(([name, bytes]) => [name, hash(bytes)])))
