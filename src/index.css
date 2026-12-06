@@ -306,7 +306,7 @@
 .proposal-avatar { flex: 0 0 auto; }
 .proposal-avatar[data-actor="codex"] { background: transparent; }
 .proposal-avatar:is([data-actor="subagent"], [data-actor="task"]) { background: var(--secondary); color: var(--secondary-foreground); }
-.codex-app-icon { display: block; flex: none; object-fit: contain; }
+.codex-app-icon { display: block; flex: none; object-fit: contain; border-radius: 0.2rem; }
 .proposal-content { min-width: 0; }
 .detail-section .proposal-author { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.15rem 0.45rem; margin-bottom: 0.22rem; }
 .proposal-author span, .proposal-author time { color: var(--muted-foreground); font-size: 0.72rem; font-weight: var(--weight-medium); }
@@ -328,8 +328,9 @@
 .run-dialog { display: flex; flex-direction: column; gap: 0; max-height: calc(100dvh - 2rem); overflow: hidden; }
 .run-dialog-header { flex: none; margin-block-end: 0.75rem; padding-inline-end: 1.5rem; text-align: start; overflow-wrap: anywhere; }
 .run-dialog-actor { display: inline-flex; align-items: center; gap: 0.35rem; align-self: flex-start; }
+.run-task-description { max-inline-size: min(100%, 72ch); overflow-wrap: anywhere; }
 .run-task-description > summary { cursor: pointer; font-size: 0.8rem; }
-.run-task-description > .markdown { max-block-size: min(20dvh, 12rem); overflow-y: auto; overscroll-behavior-y: contain; color: var(--muted-foreground); font-size: 0.8rem; }
+.run-task-description > .markdown { color: var(--muted-foreground); font-size: 0.8rem; }
 .activity-run-dialog { display: flex; flex-direction: column; max-block-size: calc(100dvh - 2rem); overflow: hidden; }
 .activity-run-dialog .run-chat { min-block-size: 0; }
 .run-dialog .run-chat { min-height: 0; align-content: start; }
@@ -431,6 +432,21 @@
 .attachment-media > img { width: 3.4rem; height: 3.4rem; object-fit: cover; }
 .attachment-media > svg { width: 0.9rem; height: 0.9rem; flex: none; margin-inline-start: 0.45rem; }
 .attachment-media > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-inline-end: 0.45rem; }
+.attachment-image-trigger { cursor: zoom-in; }
+.attachment-image-trigger:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.attachment-gallery {
+  block-size: min(56rem, calc(100dvh - 2rem - var(--safe-top) - var(--safe-bottom)));
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 0.55rem;
+  padding: 0.75rem;
+}
+.attachment-gallery-header { display: flex; align-items: center; justify-content: space-between; gap: 0.55rem; min-width: 0; }
+.attachment-gallery-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.9rem; line-height: 1.4; }
+.attachment-gallery-stage { min-width: 0; min-height: 0; overflow: hidden; border-radius: var(--radius); background: var(--pane); }
+.attachment-gallery-stage img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.attachment-gallery-controls { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; }
+.attachment-gallery-navigation { grid-column: 2; display: flex; align-items: center; gap: 0.3rem; color: var(--muted-foreground); font-size: 0.78rem; }
+.attachment-gallery-download { grid-column: 3; justify-self: end; }
 .message-attachment:has(.attachment-remove) > .attachment-media:not(:has(img)) { padding-inline-end: 1.2rem; }
 .attachment-remove { position: absolute; inset: 0.15rem 0.15rem auto auto; width: 1.25rem; height: 1.25rem; border-radius: 50%; }
 .attachment-error { padding-inline: 0.5rem; color: var(--destructive); font-size: 0.75rem; }

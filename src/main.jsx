@@ -3,7 +3,7 @@ import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import Markdown from "react-markdown"
 import { useDefaultLayout } from "react-resizable-panels"
-import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, Link, ListFilter, ListTodo, LoaderCircle, PersonStanding, Pipette, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
+import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronLeft, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Download, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, Link, ListFilter, ListTodo, LoaderCircle, PersonStanding, Pipette, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -498,8 +498,8 @@ function RunFollowUp({ action, closed, onDeployment, onReviewRun }) {
   if (!needsDelegationReview(action)) return null
   return <section className="run-follow-up" aria-label="Review output">
     <div className="run-follow-up-controls"><strong>Review output</strong>
-      <Button size="xs" variant="ghost" onClick={() => void onReviewRun(action.id, "reviewed").catch(() => {})}><UserRound /> Mark reviewed</Button>
-      <Button size="xs" variant="ghost" onClick={() => void onReviewRun(action.id, "dismissed").catch(() => {})}><X /> Dismiss</Button>
+      <Button size="xs" variant="outline" onClick={() => void onReviewRun(action.id, "reviewed").catch(() => {})}><UserRound /> Mark reviewed</Button>
+      <Button size="xs" variant="outline" onClick={() => void onReviewRun(action.id, "dismissed").catch(() => {})}><X /> Dismiss</Button>
     </div>
     <div className="run-follow-up-note"><MarkdownText>{delegationReviewReason(action)}</MarkdownText></div>
     <RunOutputFiles action={action} />
@@ -521,22 +521,81 @@ function inboxChat(messages = [], recent) {
   ])
 }
 
+const attachmentImageTypes = Object.values(attachmentImages)
+
+function attachmentUrl({ id, name, type, data }) {
+  return data ? `data:${type};base64,${data}` : `/api/attachments/${id}?name=${encodeURIComponent(name)}`
+}
+
+function AttachmentGallery({ images, selection, setSelection, trigger }) {
+  const { index, open } = selection
+  const image = images[index]
+  if (!image) return null
+  const url = attachmentUrl(image)
+  const multiple = images.length > 1
+
+  function move(step) {
+    setSelection(({ index, open }) => ({ index: (index + step + images.length) % images.length, open }))
+  }
+
+  return <Dialog open={open} onOpenChange={(open) => setSelection({ index, open })}>
+    <DialogContent className="attachment-gallery sm:max-w-6xl" showCloseButton={false} aria-describedby={undefined}
+      onCloseAutoFocus={(event) => {
+        event.preventDefault()
+        trigger.current?.focus({ preventScroll: true })
+      }}
+      onKeyDown={(event) => {
+        if (!multiple || !["ArrowLeft", "ArrowRight"].includes(event.key)) return
+        event.preventDefault()
+        move(event.key === "ArrowLeft" ? -1 : 1)
+      }}>
+      <div className="attachment-gallery-header">
+        <DialogTitle className="attachment-gallery-title" title={image.name}>{image.name}</DialogTitle>
+        <DialogClose asChild><Button size="icon" variant="ghost" aria-label="Close image viewer"><X /></Button></DialogClose>
+      </div>
+      <div className="attachment-gallery-stage"><img src={url} alt={image.name} /></div>
+      <div className="attachment-gallery-controls">
+        {multiple && <div className="attachment-gallery-navigation">
+          <Button size="icon" variant="ghost" aria-label="Previous image" onClick={() => move(-1)}><ChevronLeft /></Button>
+          <span aria-live="polite">{index + 1} / {images.length}</span>
+          <Button size="icon" variant="ghost" aria-label="Next image" onClick={() => move(1)}><ChevronRight /></Button>
+        </div>}
+        <Button asChild size="icon" variant="ghost" className="attachment-gallery-download">
+          <a href={`${url}&download=1`} download={image.name} aria-label="Download image" title="Download image"><Download /></a>
+        </Button>
+      </div>
+    </DialogContent>
+  </Dialog>
+}
+
 function MessageAttachments({ files, onRemove, preview = false }) {
+  const [selection, setSelection] = useState({ index: 0, open: false })
+  const trigger = useRef(null)
   if (!files?.length) return null
-  return <span className="message-attachments" role="group" aria-label="Attachments">
-    {files.map(({ id, name, type, data }, index) => {
-      const image = Object.values(attachmentImages).includes(type)
-      const url = data ? `data:${type};base64,${data}` : `/api/attachments/${id}?name=${encodeURIComponent(name)}`
-      const content = image ? <img src={url} alt={name} loading="lazy" /> : <><FileText aria-hidden="true" /><span>{name}</span></>
-      return <span className="message-attachment" key={`${id ?? name}:${index}`}>
-        {preview || onRemove || data ? <span title={name} className="attachment-media">{content}</span>
-          : <a href={url} title={name} className="attachment-media" target={image ? "_blank" : undefined}
-            rel={image ? "noreferrer" : undefined} download={image ? undefined : name}>{content}</a>}
-        {onRemove && <Button size="icon-xs" type="button" className="attachment-remove" title={`Remove ${name}`} aria-label={`Remove ${name}`}
-          onClick={() => onRemove(index)}><X /></Button>}
-      </span>
-    })}
-  </span>
+  const images = preview || onRemove ? [] : files.filter(({ type, data }) => !data && attachmentImageTypes.includes(type))
+
+  return <>
+    <span className="message-attachments" role="group" aria-label="Attachments">
+      {files.map((file, index) => {
+        const { id, name, type, data } = file
+        const url = attachmentUrl(file)
+        const imageIndex = images.indexOf(file)
+        const content = attachmentImageTypes.includes(type) ? <img src={url} alt={name} loading="lazy" /> : <><FileText aria-hidden="true" /><span>{name}</span></>
+        return <span className="message-attachment" key={`${id ?? name}:${index}`}>
+          {preview || onRemove || data ? <span title={name} className="attachment-media">{content}</span>
+            : imageIndex >= 0 ? <button type="button" className="attachment-media attachment-image-trigger" title={name}
+              aria-label={`View ${name}`} aria-haspopup="dialog" onClick={(event) => {
+                trigger.current = event.currentTarget
+                setSelection({ index: imageIndex, open: true })
+              }}>{content}</button>
+              : <a href={url} title={name} className="attachment-media" download={name}>{content}</a>}
+          {onRemove && <Button size="icon-xs" type="button" className="attachment-remove" title={`Remove ${name}`} aria-label={`Remove ${name}`}
+            onClick={() => onRemove(index)}><X /></Button>}
+        </span>
+      })}
+    </span>
+    <AttachmentGallery images={images} selection={selection} setSelection={setSelection} trigger={trigger} />
+  </>
 }
 
 function RunOutputFiles({ action }) {
@@ -561,7 +620,7 @@ function groupRunEntries(events) {
   return { chats, timeline }
 }
 
-function ChatLog({ entries, thinking }) {
+function ChatLog({ entries, thinking, children }) {
   const list = useRef(null)
   const pinned = useRef(true)
   useLayoutEffect(() => {
@@ -571,6 +630,7 @@ function ChatLog({ entries, thinking }) {
     const { scrollTop, scrollHeight, clientHeight } = event.currentTarget
     pinned.current = scrollHeight - scrollTop - clientHeight < 32
   }}>
+    {children}
     {entries.map(({ id, at, author, actor, label, text, threadId, attachments }) => {
       const outgoing = author === "You"
       const showAuthor = author !== actorNames.coop
@@ -593,7 +653,7 @@ function ChatLog({ entries, thinking }) {
 
 function RunTaskDescription({ body }) {
   const reference = useSourceReference(taskSource(body))
-  return body && <details className="run-task-description" open>
+  return body && <details className="run-task-description source-quote context-bubble" open>
     <summary>Task description</summary>
     {reference && <SourceLink reference={reference} />}
     <MarkdownText>{body}</MarkdownText>
@@ -605,9 +665,8 @@ function ChatDialog({ title, description, entries, thinking, onViewItem, run, ch
     <DialogTrigger asChild>{children}</DialogTrigger>
     <DialogContent className={run ? "sm:max-w-2xl activity-run-dialog" : "sm:max-w-2xl"}>
       <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
-      <RunTaskDescription body={run?.body} />
       <RunOutputFiles action={run} />
-      <ChatLog entries={entries} thinking={thinking} />
+      <ChatLog entries={entries} thinking={thinking}><RunTaskDescription body={run?.body} /></ChatLog>
       {onViewItem && <DialogFooter><DialogClose asChild><Button variant="outline" size="sm" onClick={onViewItem}>View item</Button></DialogClose></DialogFooter>}
     </DialogContent>
   </Dialog>
@@ -872,13 +931,20 @@ function MoveItemDialog({ item, inboxes, onMove, onClose, onCloseAutoFocus }) {
   </Dialog>
 }
 
-function ItemActionsMenu({ item, folders, inboxes, onChange, onMove, onMarkUnread }) {
+function ItemActionsMenu({ item, folders, inboxes, onChange, onMove, onMarkUnread, notify }) {
   const [dialog, setDialog] = useState(null)
   const trigger = useRef(null)
   const close = () => setDialog(null)
   function restoreFocus(event) {
     event.preventDefault()
     trigger.current?.focus({ preventScroll: true })
+  }
+  async function copyLink() {
+    const url = new URL(itemPath(item.inbox.id, item.id), window.location.origin)
+    try {
+      await navigator.clipboard.writeText(url.href)
+      notify("Item link copied.")
+    } catch { notify("Couldn’t copy the item link.") }
   }
 
   return <>
@@ -887,6 +953,7 @@ function ItemActionsMenu({ item, folders, inboxes, onChange, onMove, onMarkUnrea
         <Button ref={trigger} type="button" variant="ghost" size="icon" className="detail-actions-trigger" aria-label="Item actions" title="Item actions"><Ellipsis /></Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" collisionPadding={8} onCloseAutoFocus={(event) => { if (dialog) event.preventDefault() }}>
+        <DropdownMenuItem onSelect={() => void copyLink()}><Link aria-hidden="true" /> Copy link</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => void onMarkUnread().catch(() => {})}><CircleDot aria-hidden="true" /> Mark as unread</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => setDialog("triage")}><ListFilter aria-hidden="true" /> Triage</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => setDialog("move")}><FolderInput aria-hidden="true" /> Move</DropdownMenuItem>
@@ -1490,7 +1557,7 @@ function trackRunDialogPull(sheet, thread, dismiss) {
   }
 
   function start(event) {
-    if (!fullScreenRunViewport.matches || event.touches.length !== 1 || event.target.closest?.(".run-task-description")) return reset()
+    if (!fullScreenRunViewport.matches || event.touches.length !== 1) return reset()
     const { identifier, clientX, clientY } = event.touches[0]
     pull = { identifier, x: clientX, y: clientY, lastY: clientY }
   }
@@ -1587,7 +1654,6 @@ function RunDialog({ action, trigger, children }) {
       <DialogHeader className="run-dialog-header">
         <DialogTitle>{action.title || "Agent task"}</DialogTitle>
         <DialogDescription className="run-dialog-actor"><ActorIcon actor={actor} />{label}</DialogDescription>
-        <RunTaskDescription body={action.body} />
         <RunOutputFiles action={action} />
       </DialogHeader>
       <div ref={thread} className="run-chat" role="region" aria-label="Delegation chat" tabIndex={0} onScroll={({ currentTarget }) => {
@@ -1595,6 +1661,7 @@ function RunDialog({ action, trigger, children }) {
         pinned.current = scrollHeight - clientHeight - scrollTop <= 1
       }}>
         <div ref={messages} className="run-dialog-messages">
+          <RunTaskDescription body={action.body} />
           <div className="timeline-activity"><span>Assigned to Coop</span><time dateTime={assignedAt}>{dateLabel(assignedAt)}</time></div>
           {children}
           {working && (startedAt ? <WorkingTime since={startedAt} /> : <span className="context-progress" role="status"><LoaderCircle size={14} aria-hidden="true" /> Starting…</span>)}
@@ -1956,7 +2023,7 @@ function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBac
           {person && <><span>·</span><span className="detail-bar-person">{person}</span></>}
         </span>
       </button>
-      <ItemActionsMenu item={item} folders={state.folders ?? []} inboxes={inboxes} onChange={updateItem} onMove={onMove} onMarkUnread={onMarkUnread} />
+      <ItemActionsMenu item={item} folders={state.folders ?? []} inboxes={inboxes} onChange={updateItem} onMove={onMove} onMarkUnread={onMarkUnread} notify={notify} />
     </div>
     <header className="detail-header">
       <div className="detail-heading">
