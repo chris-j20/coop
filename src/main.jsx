@@ -1888,7 +1888,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
         const hasReview = needsDelegationReview(action) || action.delegation.review
         return <AgentMessage key={id} actor="coop" label={runLabel(action)} at={labelAt}>
           <div className="source-quote">
-            {hasReview ? <MarkdownText>{delegationReviewReason(action)}</MarkdownText> : action.result || "Marked done"}
+            <MarkdownText>{hasReview ? delegationReviewReason(action) : action.result || "Marked done"}</MarkdownText>
             {elapsed != null && <div className="minor">Elapsed {elapsedLabel(elapsed)}</div>}
           </div>
         </AgentMessage>
