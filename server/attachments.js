@@ -92,5 +92,5 @@ export function serveAttachment(directory, req, res, next) {
   const type = attachmentImages[match[1]]
   if (!type || req.query.download === "1") res.attachment(attachmentName(req.query.name)).type("application/octet-stream")
   else res.type(type)
-  res.sendFile(join(directory, "attachments", req.params.id), (error) => { if (error && !res.headersSent) next(error) })
+  res.sendFile(req.params.id, { root: join(directory, "attachments") }, (error) => { if (error && !res.headersSent) next(error) })
 }
