@@ -118,12 +118,12 @@ export async function activateStagedRelease({ actionId, release, signal, update,
 }
 
 export async function delegateAction({ action, context = {}, provider, projects, codexReady, signal, update, demo, tailnetRelease, automaticTailnetRelease, attachmentDirectory }) {
-  const progress = (change, type, text, id) => update((current) => ({ ...current, delegation: { ...current.delegation, ...change,
-    events: add(current.delegation.events, type, text, id) } }))
-  const finish = (status, result, extra = {}) => update((current) => {
+  const progress = (change, type, text, id, findings) => update((current) => ({ ...current, delegation: { ...current.delegation, ...change,
+    events: add(current.delegation.events, type, text, id) } }), findings)
+  const finish = (status, result, { findings, ...extra } = {}) => update((current) => {
     const finishedAt = now()
     return { ...current, status, result, finishedAt, delegation: { ...current.delegation, finishedAt, outcome: status, ...extra } }
-  })
+  }, findings)
   let started = false
   try {
     const releaseRequested = explicitlyRequestsTailnetRelease(context.request ?? (context.approvedProposal ? action.title : ""))
@@ -178,13 +178,13 @@ export async function delegateAction({ action, context = {}, provider, projects,
       const after = automatic ? await coopSourceFingerprints(cwd) : null
       if (after && (after.backend !== before.backend || (after.frontend !== before.frontend && !await tailnetRelease.backendIsCurrent(after.backend)))) {
         return finish("needs-review", "Awaiting backend deploy. Coop’s current server code needs a supervised rollout before testing on Tailnet.",
-          { durationMs: result.durationMs, release: { status: "awaiting-backend-deploy" } })
+          { durationMs: result.durationMs, findings: result.findings, release: { status: "awaiting-backend-deploy" } })
       }
       if (staging && (!automatic || (automaticTailnetRelease() && after.frontend !== before.frontend))) {
         signal.throwIfAborted()
         const receipt = await tailnetRelease.handoff(action.id, { requireSource: true })
         const release = { status: "awaiting-deploy", buildHash: receipt.buildHash, source: receipt.source, url: tailnetRelease.tailnet }
-        progress({ release, durationMs: result.durationMs }, "handoff", "Build handed back to Coop · Awaiting deploy")
+        progress({ release, durationMs: result.durationMs }, "handoff", "Build handed back to Coop · Awaiting deploy", undefined, result.findings)
         return await activateStagedRelease({ actionId: action.id, release, signal, update, tailnetRelease })
       }
       let artifacts, artifactNote
@@ -195,7 +195,7 @@ export async function delegateAction({ action, context = {}, provider, projects,
           if (skipped) artifactNote = "Some output files could not be attached. " + attachmentLimits
         } catch { artifactNote = "Coop couldn’t save the output attachments." }
       }
-      finish("needs-review", "Codex finished its turn. Review the result below.", { durationMs: result.durationMs,
+      finish("needs-review", "Codex finished its turn. Review the result below.", { durationMs: result.durationMs, findings: result.findings,
         ...(artifacts && { artifacts }), ...(artifactNote && { artifactNote }) })
     } finally {
       if (scratch) await rm(scratch, { recursive: true, force: true }).catch(() => {})

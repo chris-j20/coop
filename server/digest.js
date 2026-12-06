@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { actionRecommendationId, hasItemActions, isCurrentAction, isUpcomingTask, itemDeadline, itemRecommendations, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
 import { proposalVersions, reviewHistory } from "../shared/conversation.js"
 import { followUpStillOpen, nextFollowUp } from "../shared/follow-ups.js"
+import { sourceForUrl } from "../shared/task-source.js"
 
 export const now = () => new Date().toISOString()
 export const dispositions = ["Must act", "Can contribute", "FYI", "Ignored"]
@@ -257,6 +258,41 @@ export function dismissContextReview(item, replyId) {
   return updated
 }
 
+const findingKey = ({ text, url }) => JSON.stringify([url, text.trim().replace(/\s+/g, " ")])
+
+function mergeRunFindings(findings, retained) {
+  if (!retained.length) return findings
+  const byKey = new Map()
+  for (const finding of retained) {
+    const key = findingKey(finding)
+    if (!byKey.has(key)) byKey.set(key, finding)
+  }
+  const merged = findings.map((finding) => {
+    const cameFromRun = byKey.delete(findingKey(finding))
+    return cameFromRun && !finding.fromRun ? { ...finding, fromRun: true } : finding
+  })
+  return [...merged, ...byKey.values()]
+}
+
+export function addRunFindings(item, input, at = now()) {
+  if (!Array.isArray(input) || !input.length) return item
+  const sourced = []
+  for (const entry of input.slice(0, 5)) {
+    const evidence = typeof entry?.text === "string" ? entry.text.trim() : ""
+    if (!evidence || evidence.length > 2000) continue
+    let url
+    try { url = link(entry.url) } catch { continue }
+    if (!url) continue
+    const { source } = sourceForUrl(new URL(url))
+    sourced.push({ source: sources.includes(source) ? source : "agent", text: evidence, url, fromRun: true })
+  }
+
+  const existing = item.findings ?? []
+  const findings = mergeRunFindings(existing, sourced)
+  if (existing.length === findings.length && existing.every((finding, index) => finding === findings[index])) return item
+  return { ...item, findings, ...(findings.length > existing.length && { findingsAt: at }) }
+}
+
 export function ingest(state, rawItems) {
   const incoming = list(rawItems, 200, "Items").map(validate)
   requireValue(new Set(incoming.map(({ id }) => id)).size === incoming.length, "Each case ID can appear once per batch.")
@@ -304,6 +340,7 @@ export function ingest(state, rawItems) {
       if (merged.availableAt && merged.dueAt && merged.availableAt > merged.dueAt) merged.availableAt = merged.dueAt
       return versionRecommendation(merged, { ...entry, messages, reviewedReplyId })
     })
+    const findings = mergeRunFindings(entry.findings, previous?.findings?.filter((finding) => finding.fromRun) ?? [])
     const basisFields = [messages, entry.findings, entry.proposal, entry.recipient, entry.draft, entry.url]
     if (recommendations) basisFields.push(recommendations)
     if (reviewedReplyId) basisFields.push(reviewedReplyId)
@@ -324,7 +361,7 @@ export function ingest(state, rawItems) {
       taskEdits: previous?.taskEdits,
       dismissedDrafts: previous?.dismissedDrafts,
       dismissedTasks: previous?.dismissedTasks,
-      findingsAt: entry.findings.length && JSON.stringify(entry.findings) !== JSON.stringify(previous?.findings) ? now() : previous?.findingsAt,
+      findings, findingsAt: findings.length && JSON.stringify(findings) !== JSON.stringify(previous?.findings) ? now() : previous?.findingsAt,
       subtasksAt: subtasks?.length && JSON.stringify(subtasks) !== JSON.stringify(previous?.subtasks) ? now() : previous?.subtasksAt,
     }
     delete result.reopen

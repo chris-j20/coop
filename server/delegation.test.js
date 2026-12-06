@@ -64,6 +64,8 @@ test("a scratch Codex run can deliver files without starting another agent", asy
   })
   process.env.COOP_CODEX_BIN = executable
   writeFileSync(outside, "Outside the scratch workspace.")
+  const finding = { text: "The reference gives the supported canvas size.", url: "https://example.com/canvas" }
+  const report = `Study complete.\n\n## Sourced findings\n- ${finding.text} [Source](${finding.url})\n\nReview needed: Check the canvas.`
   writeFileSync(executable, `#!/usr/bin/env node
 import { readFileSync, writeFileSync, symlinkSync, linkSync } from "node:fs"
 import { join } from "node:path"
@@ -87,16 +89,19 @@ if (process.argv.includes("exec")) {
     symlinkSync(${JSON.stringify(outside)}, join(output, "linked.txt"))
     linkSync(${JSON.stringify(outside)}, join(output, "hard-linked.txt"))
     send({ id, result: { turn: { id: "turn-fixture" } } })
-    send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: "Review needed: Check the canvas." } } })
+    send({ method: "item/completed", params: { threadId, item: { type: "agentMessage", text: ${JSON.stringify(report)} } } })
     send({ method: "turn/completed", params: { threadId, turn: { status: "completed", durationMs: 25 } } })
   })
 }
 `, { mode: 0o700 })
   let action = { id: "fixture", kind: "task", title: "Design study", body: "Return the canvas.", status: "claimed", delegation: { events: [] } }
+  let findings
   await delegateAction({ action, provider: "chatgpt", projects: new Map(), codexReady: () => true, signal: AbortSignal.timeout(5000),
-    attachmentDirectory: data, update: (change) => { action = change(action) } })
+    attachmentDirectory: data, update: (change, evidence) => { action = change(action); findings = evidence } })
 
   assert.equal(action.status, "needs-review")
+  assert.deepEqual(findings, [finding])
+  assert.equal(action.delegation.events.findLast(({ type }) => type === "message").text, report)
   assert.equal(delegationReviewReason(action), "Check the canvas.")
   assert.deepEqual(action.delegation.artifacts.map(({ name }) => name), ["study.zip"])
   assert.equal(readFileSync(join(data, "attachments", action.delegation.artifacts[0].id), "utf8"), "PK test archive")

@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { promisify } from "node:util"
+import { findingsFromRunMessage, runFindingsPrompt } from "./run-findings.js"
 
 const exec = promisify(execFile)
 const timeout = 12_000
@@ -72,7 +73,7 @@ export function runCodexWork({ cwd, title, body, project, staging, output, signa
       project ? "--disable" : "--enable", "multi_agent"],
     { cwd, env: { ...process.env, COOP_ACCESS_TOKEN: undefined }, stdio: ["pipe", "pipe", "ignore"] })
     const lines = createInterface({ input: child.stdout })
-    let threadId, turnId, delegated, interruptTimer, finished
+    let threadId, turnId, delegated, interruptTimer, finished, finalMessage
     const startupTimer = setTimeout(() => finish(new Error("Codex did not start the task in time.")), 30_000)
     const budget = setTimeout(interrupt, 30 * 60_000)
 
@@ -104,7 +105,7 @@ export function runCodexWork({ cwd, title, body, project, staging, output, signa
     function startTurn() {
       const handoff = staging ? `\n\n${staging.automatic ? "Tailnet is this project's test surface. If you change the app's frontend, prepare a tested release build at the end of this task. Skip packaging for read-only work." : "Prepare the frontend build for Coop’s Tailnet release worker."} Use npm run build -- --outDir ${JSON.stringify(staging.build)}. Run the tests before handing it back. If the sandbox blocks temporary test files, copy server, shared, and package.json into a test-source folder under ${JSON.stringify(staging.folder)}. Put TMPDIR and GIT_CEILING_DIRECTORIES in a separate test-tmp folder alongside test-source. The live backend stays running, so report if this change requires a backend rollout. If this is a working frontend build and the tests passed, write {"scope":"frontend","tests":"passed"} as JSON to ${JSON.stringify(staging.receipt)}. The deployment worker handles activation and live verification.` : ""
       const attachments = output ? `\n\nIf your work produces files for the user, copy only the final deliverables into ${JSON.stringify(output)}. Put the files directly in that folder. Include up to six files, 5 MB each and 16 MB total. Package supporting files together when useful. Coop attaches them privately to the result. Refer to them by name without local file links. Do not include credentials, private configuration, or unrelated files.` : ""
-      const input = [{ type: "text", text: `Task approved in Coop: ${title}\n\n${body}${handoff}${attachments}\n\nEnd your final update with a single plain-text "Review needed:" line. In one or two sentences, say what the person should check and why, including any verification you couldn't perform.` }]
+      const input = [{ type: "text", text: `Task approved in Coop: ${title}\n\n${body}${handoff}${attachments}\n\n${runFindingsPrompt} In your final update, put any findings under the heading "## Sourced findings", with one bullet per finding in the form "- Finding text. [Source](https://example.com/page)". Leave out the heading if there are no findings.\n\nEnd your final update with a single plain-text "Review needed:" line. In one or two sentences, say what the person should check and why, including any verification you couldn't perform.` }]
       send(4, "turn/start", { threadId, cwd, input, sandboxPolicy: {
         type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true,
       } })
@@ -142,7 +143,10 @@ export function runCodexWork({ cwd, title, body, project, staging, output, signa
           child.stdin.write(JSON.stringify({ id, error: { code: -32601, message: "Interactive requests are unavailable in Coop." } }) + "\n")
         } else if (params?.threadId === threadId && method === "item/completed") {
           const item = params.item
-          if (item.type === "agentMessage" && item.text) onActivity("message", item.text, item.id)
+          if (item.type === "agentMessage" && item.text) {
+            finalMessage = item.text
+            onActivity("message", item.text, item.id)
+          }
           const childStarted = (item.type === "collabAgentToolCall" && item.tool === "spawnAgent" && item.receiverThreadIds?.length) ||
             (item.type === "subAgentActivity" && item.kind === "started" && item.agentThreadId)
           if (!delegated && childStarted) {
@@ -150,7 +154,8 @@ export function runCodexWork({ cwd, title, body, project, staging, output, signa
             onActivity("handoff", "Started a Codex subagent", item.id)
           }
         } else if (params?.threadId === threadId && method === "turn/completed") {
-          finish(null, { status: params.turn.status, durationMs: params.turn.durationMs })
+          const { status, durationMs } = params.turn
+          finish(null, { status, durationMs, findings: status === "completed" ? findingsFromRunMessage(finalMessage) : [] })
         }
       } catch (error) { finish(error) }
     })

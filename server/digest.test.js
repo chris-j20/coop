@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import { actionIsReady, addActionNextSteps, addContextReply, addManual, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, expireSchedules, finishAction, finishManually, ingest, makeAction, moveItem, patchItem, recordReview, recoverOpeningRequests, resolveDelegationReview, resolveDeployment, scheduleTask } from "./digest.js"
+import { actionIsReady, addActionNextSteps, addContextReply, addManual, addRunFindings, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, expireSchedules, finishAction, finishManually, ingest, makeAction, moveItem, patchItem, recordReview, recoverOpeningRequests, resolveDelegationReview, resolveDeployment, scheduleTask } from "./digest.js"
 import { delegationReviewReason, isCurrentAction, isUpcomingTask, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorTasks, pastedThreadLink } from "./coordinator.js"
 import { applyInboxResult, inboxPrompt } from "./inbox-coordinator.js"
@@ -869,13 +869,47 @@ test("a Message thread review goes straight to Chrome with the original URL and 
   assert.equal(claim.work.sourceUrl, url)
   assert.equal(claim.work.kind, "thread-review")
   assert.equal(claim.work.advice, sourceCoverage.outlook.advice)
-  const report = { actionId: action.id, claimId: claim.work.claimId, result: "The sender confirmed Thursday." }
+  const result = "The sender confirmed Thursday."
+  const report = { actionId: action.id, claimId: claim.work.claimId, result, findings: [{ text: result, url }] }
   const finished = finishBrowserTask(claim.state, report)
   assert.equal(finished.queue[0].status, "done")
   assert.equal(finished.queue[0].result, report.result)
   assert.equal(finished.scans, scans)
   assert.equal(finished.items[0].closedAt, null)
-  assert.equal(finishBrowserTask(claim.state, report, Date.now(), true).queue[0].status, "needs-review")
+  const timeline = conversationEntries(finished.items[0], finished.queue, [])
+  const investigation = timeline.find(({ type }) => type === "investigation")
+  assert.deepEqual(investigation.value, [{ text: result, url, source: "outlook", fromRun: true }])
+  assert.equal(investigation.at, finished.queue[0].finishedAt)
+  assert.equal(timeline.find(({ type }) => type === "delegate-result").value.action.result, report.result)
+  const blocked = finishBrowserTask(claim.state, report, Date.now(), true)
+  assert.equal(blocked.queue[0].status, "needs-review")
+  assert.equal(blocked.items, claim.state.items)
+})
+
+test("run evidence is deduplicated, requires a source link and survives a later source refresh", () => {
+  const url = "https://work.slack.com/archives/C123/p123456"
+  const existing = { source: "gmail", text: "The original request is open." }
+  const finding = { text: "Thursday was confirmed.", url }
+  const initial = ingest(empty, [{ ...first, findings: [existing] }])
+  const [item] = initial.items
+  const withRun = addRunFindings(item, [
+    finding,
+    { ...finding, text: " Thursday  was confirmed. " },
+    { text: "Server receipt is still unverified.", url },
+    { text: "Missing source" },
+    { text: "Unsafe source", url: "javascript:alert(1)" },
+  ])
+  assert.deepEqual(withRun.findings.map(({ text }) => text), [
+    "The original request is open.", "Thursday was confirmed.", "Server receipt is still unverified.",
+  ])
+  assert.equal(addRunFindings(withRun, [finding]), withRun)
+  const refreshed = ingest({ ...initial, items: [withRun] }, [{ ...first, findings: [existing, finding] }])
+  assert.equal(refreshed.items[0].findings.length, 3)
+  const newer = ingest(refreshed, [{ ...first, findings: [{ text: "The schedule changed." }] }])
+  assert.deepEqual(newer.items[0].findings.map(({ text }) => text), [
+    "The schedule changed.", "Thursday was confirmed.", "Server receipt is still unverified.",
+  ])
+  assert.equal(newer.items[0].closedAt, null)
 })
 
 test("Coop asks for the original link, then uses the pasted link and preserves the original request", () => {

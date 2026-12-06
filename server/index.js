@@ -19,7 +19,7 @@ import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./ag
 import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator, pastedThreadLink } from "./coordinator.js"
 import { activateStagedRelease, delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
-import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text } from "./digest.js"
+import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, addRunFindings, cancelAction, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text } from "./digest.js"
 import { demo } from "./demo.js"
 import { agentProviders } from "../shared/agents.js"
 import { actionRecommendationId, isActiveAction, isCurrentAction, isUpcomingTask, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
@@ -606,10 +606,10 @@ function startPendingChromeTask() {
     inbox.save(claim.state, "Start assigned Chrome investigation")
     const controller = new AbortController()
     chromeRun = controller
-    const recordResult = ({ result, retryable }) => {
+    const recordResult = ({ result, findings, retryable }) => {
       const current = inbox.get()
       if (!current.queue.some((entry) => entry.id === work.actionId && entry.claimId === work.claimId)) return
-      const next = finishBrowserTask(current, { actionId: work.actionId, claimId: work.claimId, result }, Date.now(), retryable)
+      const next = finishBrowserTask(current, { actionId: work.actionId, claimId: work.claimId, result, findings }, Date.now(), retryable)
       inbox.save(next, "Record assigned Chrome investigation")
     }
     void runChromeInvestigation(work, connection, controller.signal)
@@ -742,10 +742,16 @@ function runDelegatedWork(inbox, actionId, run) {
   if (delegatedRuns.has(actionId)) return
   const controller = new AbortController()
   delegatedRuns.set(actionId, controller)
-  const update = (change) => {
+  const update = (change, findings) => {
     const state = inbox.get()
-    const queue = state.queue.map((entry) => entry.id === actionId && entry.status === "claimed" ? change(entry) : entry)
-    inbox.save({ ...state, queue }, "Update coop delegation")
+    const current = state.queue.find((entry) => entry.id === actionId && entry.status === "claimed")
+    if (!current) return
+    const action = change(current)
+    const queue = state.queue.map((entry) => entry === current ? action : entry)
+    const items = findings?.length
+      ? state.items.map((item) => item.id === action.itemId ? addRunFindings(item, findings, action.finishedAt) : item)
+      : state.items
+    inbox.save({ ...state, items, queue }, "Update coop delegation")
   }
   void run(controller.signal, update).catch((error) => console.error("Could not record coop delegation:", error.message))
     .finally(() => delegatedRuns.delete(actionId))
@@ -928,6 +934,7 @@ api.post("/queue/:id/result", (req, res) => {
   let item = { ...getItem(state, action.itemId), result }
   const finished = finishAction(action, item, outcome, result)
   item = addActionNextSteps(item, action, req.body?.nextSteps, finished.finishedAt)
+  if (outcome === "done") item = addRunFindings(item, req.body?.findings, finished.finishedAt)
   const queue = state.queue.map((entry) => entry.id === action.id ? finished : entry)
   if (req.body?.closesItem === true && outcome === "done" && action.kind === "task" && !item.closedAt && isCurrentAction(item, action) &&
     !pendingRecommendations(item, queue).length && !queue.some((entry) => entry.itemId === item.id && isActiveAction(entry))) {

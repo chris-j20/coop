@@ -66,11 +66,13 @@ test("the same inbox Chrome guidance accompanies source reviews and read-only in
   assert.equal(investigation.work.advice, undefined)
   assert.equal(pendingBrowserTask(investigation.state), undefined)
 
-  const report = { actionId: action.id, claimId: investigation.work.claimId, result: "Checked the console." }
+  const report = { actionId: action.id, claimId: investigation.work.claimId, result: "Checked the console.",
+    findings: [{ text: "The report contains three events.", url: "https://console.firebase.google.com/project/test/report" }] }
   assert.throws(() => finishBrowserTask(pending, report, startedAt + 1000), /no longer active/)
   const recorded = finishBrowserTask(investigation.state, report, startedAt + 1000)
   assert.equal(recorded.queue[0].status, "needs-review")
   assert.equal(recorded.queue[0].result, report.result)
+  assert.equal(recorded.items[0].findings[0].url, report.findings[0].url)
   assert.equal(recorded.scans, pending.scans)
   const expired = expireBrowserTasks(investigation.state, false, Date.parse(investigation.work.expiresAt))
   assert.throws(() => finishBrowserTask(expired, report), /no longer active/)

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { requireValue, text } from "./digest.js"
+import { addRunFindings, requireValue, text } from "./digest.js"
 
 const leaseMs = 20 * 60_000
 
@@ -53,7 +53,10 @@ export function finishBrowserTask(state, report, at = Date.now(), retryable = fa
   const status = action.delegation.threadReview && !retryable ? "done" : "needs-review"
   const finished = browserResult(action, result, new Date(at).toISOString(), status)
   if (retryable) finished.delegation.retryable = true
-  return { ...state, queue: state.queue.map((entry) => entry === action ? finished : entry) }
+  const items = !retryable && report.findings?.length
+    ? state.items.map((item) => item.id === action.itemId ? addRunFindings(item, report.findings, finished.finishedAt) : item)
+    : state.items
+  return { ...state, items, queue: state.queue.map((entry) => entry === action ? finished : entry) }
 }
 
 export function expireBrowserTasks(state, paused, at = Date.now()) {
