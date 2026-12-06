@@ -16,7 +16,7 @@ import { pollReviewBridge } from "./review-bridge.js"
 import { browserTaskActive, claimBrowserTask, expireBrowserTasks, finishBrowserTask, pendingBrowserTask } from "./browser-tasks.js"
 import { chromePairing, openChromeConnections, runChromeInvestigation, verifyChromeConnection } from "./chrome-worker.js"
 import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
-import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator } from "./coordinator.js"
+import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator, pastedThreadLink } from "./coordinator.js"
 import { activateStagedRelease, delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
 import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text } from "./digest.js"
@@ -258,6 +258,7 @@ api.post("/agents/:provider/verify", async (req, res) => {
   requireValue(!agentsPaused(), "Agents were paused during verification.")
   requireValue(store.get().connections?.[provider] === connection, "The connection changed while you were verifying it. Try again.")
   saveConnection(provider, { enabled: true, checkedAt: now(), error }, `Check ${agentProviders[provider].name} connection`)
+  if (provider === "chatgpt" && !error) startPendingChromeTask()
   res.json(agentSettings(req.inbox))
 })
 
@@ -436,16 +437,18 @@ api.post("/items/:id/replies", async (req, res) => {
       let latest
       let next
       try {
-        const turn = demoMode ? { response: demoCoordinator(reply.body) } : await runAgentTurn(orchestrator,
+        const threadLinkReply = pastedThreadLink(sent)
+        const turn = threadLinkReply ? { response: { operation: "request_review", target: "" } }
+          : demoMode ? { response: demoCoordinator(reply.body) } : await runAgentTurn(orchestrator,
           coordinatorPrompt(sent, tasks, reply.body, recorded.sourceCoverage, folderPaths(recorded.folders), otherInboxes(inboxId), req.inbox.info.name), coordinatorSchema, controller.signal, files)
         latest = req.inbox.get()
         requireValue(!controller.signal.aborted && getItem(latest, item.id) === sent && latest.orchestrator === orchestrator && activeConnection(orchestrator) === connection,
           "The item or coordinator changed while this ran.")
         const sessionId = demoMode ? null : agentSessionId(orchestrator.provider, turn.sessionId)
-        requireValue(demoMode || (sessionId && (!orchestrator.sessionId || orchestrator.sessionId === sessionId)), "The agent returned a different session.")
+        requireValue(demoMode || threadLinkReply || (sessionId && (!orchestrator.sessionId || orchestrator.sessionId === sessionId)), "The agent returned a different session.")
         if (turn.response.operation === "create_task") {
           captureTask(req.inbox, latest, turn.response, sent.folderId, reply, (state, location, replyText) => ({
-            ...applyCoordinatorResult(state, sent, reply.id, tasks, { operation: "reply", reply: replyText }, location),
+            ...applyCoordinatorResult(state, sent, reply.id, tasks, { operation: "reply", reply: replyText }, { createdItem: location }),
             ...(sessionId && !orchestrator.sessionId && { orchestrator: { ...orchestrator, sessionId } }),
           }))
           if (!res.headersSent) res.status(201).json({ id: item.id, coordinator: true, closed: Boolean(item.closedAt) })
@@ -461,7 +464,12 @@ api.post("/items/:id/replies", async (req, res) => {
           if (!res.headersSent) return res.status(201).json({ id: item.id, coordinator: true, closed: Boolean(item.closedAt), location })
           return
         }
-        next = applyCoordinatorResult(latest, sent, reply.id, tasks, turn.response)
+        let chromeStatus
+        if (turn.response.operation === "request_review") {
+          if (!chromeConnections.get(inboxId, latest.browserAccess?.profile)) chromeStatus = "unpaired"
+          else if (!activeConnection({ provider: "chatgpt" })) chromeStatus = "unverified"
+        }
+        next = applyCoordinatorResult(latest, sent, reply.id, tasks, turn.response, { chromeStatus })
         if (sessionId && !orchestrator.sessionId) next.orchestrator = { ...orchestrator, sessionId }
       } catch (error) {
         latest = req.inbox.get()
@@ -472,6 +480,7 @@ api.post("/items/:id/replies", async (req, res) => {
         next = applyCoordinatorResult(latest, current, reply.id, [], { operation: "reply", reply: message })
       }
       req.inbox.save(next, "Record coordinator outcome")
+      if (next.queue.some((action) => action.delegation?.replyId === reply.id && action.delegation.threadReview)) startPendingChromeTask()
       for (const action of next.queue.filter((entry) => entry.delegation?.replyId === reply.id && entry.status === "claimed")) {
         startDelegation(req.inbox, action, orchestrator.provider)
       }
@@ -592,7 +601,8 @@ function startPendingChromeTask() {
     const { inbox, state, action, connection } = pending
     const claim = claimBrowserTask(state, action)
     const item = getItem(state, action.itemId)
-    const work = { ...claim.work, itemTitle: item.title, source: item.source, sourceUrl: item.url || item.messages?.findLast((entry) => entry.url)?.url }
+    const work = { ...claim.work, itemTitle: item.title,
+      ...(claim.work.kind === "investigation" && { source: item.source, sourceUrl: item.url || item.messages?.findLast((entry) => entry.url)?.url }) }
     inbox.save(claim.state, "Start assigned Chrome investigation")
     const controller = new AbortController()
     chromeRun = controller

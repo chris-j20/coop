@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { actionRecommendationId, canDelegateQueuedTask, delegationReviewReason, isActiveAction, isUpcomingTask, needsDelegationReview, needsDeployment, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
-import { addItemTask, cancelAction, correctItem, dismissTask, editTaskRecommendation, event, finishManually, makeAction, moveItem, now, patchItem, recordReview, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, saveGuidance, scheduleTask, text } from "./digest.js"
+import { addItemTask, cancelAction, correctItem, dismissTask, editTaskRecommendation, event, finishManually, makeAction, moveItem, now, patchItem, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, saveGuidance, scheduleTask, text } from "./digest.js"
 import { markItemUnread } from "./unread.js"
+import { linksIn, sourceForUrl } from "../shared/task-source.js"
+import { queueBrowserTask } from "./browser-tasks.js"
+import { publicWebsiteUrl } from "./source-identity.js"
 
 const operations = ["reply", "mark_item_done", "mark_item_unread", "reopen_item", "correct_item", "clear_response_deadline", "clear_escalation", "save_guidance", "add_task", "create_task", "complete_task", "dismiss_task", "edit_task", "schedule_task", "log_activity", "request_review", "delegate_task", "move_item", "move_item_to_inbox"]
 export const coordinatorSchema = {
@@ -58,7 +61,7 @@ Use schedule_task when the user gives a proposed one-time task or unsent draft a
 Use delegate_task when the user clearly asks you to carry out repo or folder work, substantive investigation, or scripting. For an existing outstanding task use its exact reference in target. Otherwise set title and text to the task and its scope as explicitly requested. State that Coop will choose a worker, and leave the detailed routing to the handoff. A repository name is enough for the handoff to look up a checkout. Keep simple updates and one-off commands with the coordinator. Ask for clarification if the user only asks what would happen or the task is ambiguous.
 For a queued task with canDelegate set to true, use delegate_task with its exact reference when the user asks to get it started or confirms an offer to assign it. Reuse the existing task and approval. If assignment is unavailable, explain that rather than creating a new task.
 An explicit request to deploy the Coop frontend to Tailnet also uses delegate_task. Keep the destination and frontend scope in the requested task; the release worker reports whether the rollout succeeded.
-Use request_review when the user asks for new source evidence. Set target to the source ID if the user specified one, or leave it empty for a general review. Follow the inbox's source coverage and use its advice to guide the handoff. If coverage is configured and the requested source is disabled, explain that it needs to be enabled in Settings. Report that new review work is queued only for request_review.
+Use request_review when the user tells you about an update in the original thread and asks you to look there, asks you to retry that check, or supplies the link you asked for. Set target to a source ID only if the user names the app. Coop resolves the original link and either starts a read-only Chrome run or asks the user to paste the link. Do not infer a URL from a person's name, the case summary, or an unrelated link. Leave title and text empty.
 For operations on an existing task, use its exact reference. A subtask has a title only. For edit_task, supply the new title and/or detail and leave the other field empty to keep it. For log_activity, put the factual note in text. When the target is unclear, ask which one. Use empty strings for unused fields. Keep reply short. Coop applies the operation after you respond.
 
 Item context:
@@ -79,15 +82,45 @@ Latest message from the user:
 ${JSON.stringify(request)}`
 }
 
-export function applyCoordinatorResult(state, item, replyId, tasks, response, createdItem) {
+function threadReviewLink(value, savedSource) {
+  const url = publicWebsiteUrl(value)
+  if (!url || (url.pathname === "/" && !url.hash && !url.search)) return
+  const { source } = sourceForUrl(url)
+  if (savedSource && source !== "website" && source !== savedSource) return
+  return { url: url.href, source: savedSource ?? (reviewSources.includes(source) ? source : null) }
+}
+
+function originalThread(item, body, source) {
+  const matches = (link) => link && (!source || link.source === source)
+  if (/https?:\/\//i.test(body)) {
+    const [url, other] = linksIn(body)
+    const link = url && !other && threadReviewLink(url.href)
+    return matches(link) ? link : undefined
+  }
+  const savedLink = reviewSources.includes(item.source) && threadReviewLink(item.url, item.source)
+  if (matches(savedLink)) return savedLink
+
+  const links = new Map()
+  for (const message of item.messages ?? []) {
+    const messageSource = message.source ?? item.source
+    const link = reviewSources.includes(messageSource) && threadReviewLink(message.url, messageSource)
+    if (matches(link)) links.set(link.url, link)
+  }
+  return links.size === 1 ? links.values().next().value : undefined
+}
+
+export function pastedThreadLink(item) {
+  return Boolean(typeof item.replies?.at(-2)?.threadReviewRequest === "string" && /^https?:\/\/\S+$/i.test(item.replies.at(-1).body.trim()))
+}
+
+export function applyCoordinatorResult(state, item, replyId, tasks, response, { createdItem, chromeStatus } = {}) {
   requireValue(response && operations.includes(response.operation), "The coordinator returned an invalid action.")
-  const closing = response.operation === "mark_item_done"
   const fallback = { mark_item_done: "Marked done.", mark_item_unread: "Marked unread.", dismiss_task: "I dismissed the task." }[response.operation]
-  const reply = text(response.reply, 4000, "Coordinator response", Boolean(fallback)) || fallback
+  let reply = response.operation === "request_review" ? "" : text(response.reply, 4000, "Coordinator response", Boolean(fallback)) || fallback
   let next = { ...item }
   let queue = state.queue
-  let scans = state.scans
   let saved
+  let threadReviewRequest
 
   if (response.operation === "mark_item_done") {
     next = patchItem(next, { done: true }, { actor: "coop" })
@@ -130,15 +163,31 @@ export function applyCoordinatorResult(state, item, replyId, tasks, response, cr
       queue = [...queue, { ...action, status: "claimed", delegation: { replyId, events: [] } }]
     }
   } else if (response.operation === "request_review") {
-    const source = text(response.target, 50, "Review source", true)
+    const current = item.replies?.at(-1)
+    requireValue(current?.id === replyId, "This message is no longer the latest reply.")
+    const previousRequest = item.replies.at(-2)?.threadReviewRequest
+    const suppliedLink = pastedThreadLink(item)
+    const source = text(suppliedLink ? "" : response.target, 50, "Review source", true)
     requireValue(!source || reviewSources.includes(source), "That review source is unavailable.")
-    requireValue(!state.sourceCoverage || (source ? state.sourceCoverage[source]?.enabled : Object.values(state.sourceCoverage).some((entry) => entry.enabled)),
+    const link = originalThread(item, current.body, source)
+    const requestedSource = link?.source || source
+    requireValue(!requestedSource || !state.sourceCoverage || state.sourceCoverage[requestedSource]?.enabled,
       "Enable the source in Settings before requesting a review.")
-    delete next.reviewedReplyId
-    scans = recordReview(scans ?? {}, "requested")
-    queue = queue.map((action) => action.itemId === item.id && ["approved", "ready", "scheduled"].includes(action.status)
-      ? cancelAction(action, "Review the updated source context before approving this action.") : action)
-    event(next, source ? `Source review requested by coop: ${source}` : "Source review requested by coop")
+    const request = previousRequest ?? current.body
+    next.reviewedReplyId = replyId
+    if (!link) {
+      reply = "Please paste the link to the original thread so I can check the update."
+      threadReviewRequest = request
+    } else {
+      reply = chromeStatus === "unpaired" ? "Pair this inbox’s Chrome profile in Settings → Sources. I’ll check the thread once it’s paired."
+        : chromeStatus === "unverified" ? "Verify ChatGPT in Settings → Agents. I’ll check the thread once the connection is ready."
+        : "I’ll check the original thread in Chrome."
+      queue = queue.map((action) => action.itemId === item.id && !action.delegation?.threadReview && ["approved", "ready", "scheduled"].includes(action.status)
+        ? cancelAction(action, "Review the updated source context before approving this action.") : action)
+      queue = [...queue, queueBrowserTask({ id: randomUUID(), itemId: item.id, kind: "task", title: "Check the original thread",
+        body: previousRequest && !suppliedLink ? `${request}\n\nLatest clarification: ${current.body}` : request,
+        date: now(), delegation: { replyId, threadReview: link } })]
+    }
   } else if (["complete_task", "dismiss_task", "edit_task", "schedule_task"].includes(response.operation)) {
     const index = Number(response.target) - 1
     const target = Number.isInteger(index) && String(index + 1) === response.target ? tasks[index] : undefined
@@ -190,8 +239,8 @@ export function applyCoordinatorResult(state, item, replyId, tasks, response, cr
   next.replies = next.replies.map((entry) => entry.id === replyId ? { ...entry, agentReply: reply, agentReplyAt: now(),
     ...(createdItem && { createdItem }),
     ...(saved && { guidanceScope: saved.note.scope }),
-    ...(response.operation === "request_review" && response.target ? { reviewSource: response.target } : {}) } : entry)
-  const outcome = { ...state, items: state.items.map((entry) => entry.id === item.id ? next : entry), queue, scans,
+    ...(threadReviewRequest !== undefined && { threadReviewRequest }) } : entry)
+  const outcome = { ...state, items: state.items.map((entry) => entry.id === item.id ? next : entry), queue,
     ...(saved && { guidance: saved.guidance }) }
   return response.operation === "mark_item_unread" ? markItemUnread(outcome, item.id) : outcome
 }

@@ -12,7 +12,7 @@ const sources = [
 
 const httpsLink = /https:\/\/(?:[^\s()[\]<>"'`]|\([^\s()<>]+\))+/gi
 
-function linksIn(body) {
+export function linksIn(body) {
   const links = new Map()
   for (const match of body?.match(httpsLink) ?? []) {
     try {
@@ -23,15 +23,19 @@ function linksIn(body) {
   return [...links.values()]
 }
 
+export function sourceForUrl(url) {
+  const host = url.hostname
+  const [source, name] = sources.find(([, , domains]) => domains.some((domain) => host === domain || host.endsWith("." + domain))) ??
+    ["website", host.replace(/^www\./, "")]
+  return { source, name, url: url.href }
+}
+
 export function taskSource(...contexts) {
   for (const body of contexts) {
     const [url, other] = linksIn(body)
     if (other) return null
     if (!url) continue
-    const host = url.hostname
-    const [source, name] = sources.find(([, , domains]) => domains.some((domain) => host === domain || host.endsWith("." + domain))) ??
-      ["website", host.replace(/^www\./, "")]
-    return { source, name, url: url.href }
+    return sourceForUrl(url)
   }
   return null
 }

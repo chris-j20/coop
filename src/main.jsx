@@ -24,7 +24,7 @@ import { attachmentImages, attachmentLimits, maxAttachmentBytes, maxAttachments,
 import { allInboxesId, inboxPath, itemPath, readRoute } from "../shared/routes.js"
 import { useItemNotifications } from "./item-notifications.js"
 import { applyTint, readTint, saveTint, tintContrast, tintPresets } from "./primary-tint.js"
-import { taskSource } from "./task-source.js"
+import { taskSource } from "../shared/task-source.js"
 import "@fontsource-variable/geist"
 import "./index.css"
 

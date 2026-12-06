@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { taskSource } from "./task-source.js"
+import { taskSource } from "../shared/task-source.js"
 
 test("delegated tasks keep the exact Firebase issue link from the request", () => {
   const url = "https://console.firebase.google.com/project/example/crashlytics/issues/(sample)?range=7d#events"

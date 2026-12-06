@@ -92,7 +92,7 @@ Keep the scheduled browser worker for source reviews. Existing workers that call
 
 `node server/cli.js work` also returns the selected inbox, review request, lookback, outstanding items, replies awaiting review, saved guidance, manual notes awaiting enrichment, and count of actions released for execution. Existing review workers can continue to use it.
 
-The work response includes `sourceCoverage`. When configured, review only enabled sources and follow their advice. A coordinator can also queue a source review from **Message thread**. The pending message appears in `contextReviews`, with `reviewSource` when the request names a specific app. The review worker reports what it checked and any access gaps.
+The work response includes `sourceCoverage`. When configured, review only enabled sources and follow their advice. The review worker reports what it checked and any access gaps. When you ask **Message thread** to check an original thread, Coop runs a read-only investigation through the paired Chrome profile and posts the result in the item’s run history. If it can’t identify the original thread, it asks you to paste the link.
 
 The work response also lists the current inbox's `folders`. Include the matching `folderId` when ingesting a reviewed item. Omit it when the correct folder is unclear. A move made from the app takes precedence over later reviews.
 

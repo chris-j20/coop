@@ -6,7 +6,7 @@ import { join } from "node:path"
 import test from "node:test"
 import { actionIsReady, addActionNextSteps, addContextReply, addManual, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, expireSchedules, finishAction, finishManually, ingest, makeAction, moveItem, patchItem, recordReview, recoverOpeningRequests, resolveDelegationReview, resolveDeployment, scheduleTask } from "./digest.js"
 import { delegationReviewReason, isCurrentAction, isUpcomingTask, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
-import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorTasks } from "./coordinator.js"
+import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorTasks, pastedThreadLink } from "./coordinator.js"
 import { applyInboxResult, inboxPrompt } from "./inbox-coordinator.js"
 import { capturedBrief, conversationEntries, groupReplyEffects, groupTimelineTimes } from "../shared/conversation.js"
 import { nextFollowUp } from "../shared/follow-ups.js"
@@ -14,6 +14,7 @@ import { openStore } from "./store.js"
 import { openInboxes, saveFolder } from "./inboxes.js"
 import { folderPaths, folderSubtreeIds } from "../shared/folders.js"
 import { parseAttachments } from "./attachments.js"
+import { claimBrowserTask, expireBrowserTasks, finishBrowserTask, pendingBrowserTask } from "./browser-tasks.js"
 
 const empty = { items: [], queue: [] }
 const first = {
@@ -842,21 +843,70 @@ test("closing an email without replying still confirms in Coop and cancels the q
   assert.ok(confirmation.effects.some(({ type, value }) => type === "activity" && value === "Marked done by coop"))
 })
 
-test("source reviews use the inbox's enabled sources and keep the latest request for a review worker", () => {
-  const initial = ingest(empty, [first])
-  const sourceCoverage = { outlook: { enabled: true, advice: "Use the fixture browser profile." }, gmail: { enabled: false, advice: "Do not include this." } }
-  const state = addContextReply({ ...initial, sourceCoverage }, initial.items[0], { body: "Check for a fresh Outlook reply." }, { coordinator: true })
-  const [item] = state.items
-  const message = item.replies.at(-1)
-  const prompt = coordinatorPrompt(item, [], message.body, sourceCoverage)
-  assert.match(prompt, /Use the fixture browser profile/)
-  assert.doesNotMatch(prompt, /Do not include this/)
-  const respond = (target) => applyCoordinatorResult(state, item, message.id, [], { operation: "request_review", target, reply: "Review requested." })
-  assert.throws(() => respond("gmail"), /Enable the source/)
-  const updated = respond("outlook")
-  assert.ok(updated.scans.requestedAt)
-  assert.equal(pendingContextReply(updated.items[0]).reviewSource, "outlook")
-  assert.equal(updated.items[0].closedAt, null)
+function postThreadMessage(state, body, target = "", options) {
+  const recorded = addContextReply(state, state.items[0], { body }, { coordinator: true })
+  const item = recorded.items[0]
+  return applyCoordinatorResult(recorded, item, item.replies.at(-1).id, [], { operation: "request_review", target }, options)
+}
+
+test("a Message thread review goes straight to Chrome with the original URL and source advice", () => {
+  const url = "https://outlook.office.com/mail/inbox/id/fixture-message"
+  const initial = ingest(empty, [{ ...first, source: "outlook", url }])
+  const browserAccess = { profile: "Default" }
+  const scans = { requestedAt: "2026-12-03T00:00:00.000Z" }
+  const sourceCoverage = { outlook: { enabled: true, advice: "Verify the fixture mailbox." }, gmail: { enabled: false, advice: "Do not include this." } }
+  const state = { ...initial, browserAccess, scans, sourceCoverage }
+  const updated = postThreadMessage(state, "Check for a fresh reply.")
+  const [item] = updated.items
+  assert.equal(updated.scans, scans)
+  assert.equal(pendingContextReply(item), undefined)
+  const action = pendingBrowserTask(updated)
+  assert.equal(pendingBrowserTask({ ...updated, sourceCoverage: { outlook: { enabled: false } } }), undefined)
+  assert.equal(action.delegation.replyId, item.replies.at(-1).id)
+  assert.match(coordinatorPrompt(item, [], "Check for a fresh reply.", sourceCoverage), /Verify the fixture mailbox/)
+  assert.throws(() => postThreadMessage(state, "Check Gmail.", "gmail"), /Enable the source/)
+  const claim = claimBrowserTask(updated, action)
+  assert.equal(claim.work.sourceUrl, url)
+  assert.equal(claim.work.kind, "thread-review")
+  assert.equal(claim.work.advice, sourceCoverage.outlook.advice)
+  const report = { actionId: action.id, claimId: claim.work.claimId, result: "The sender confirmed Thursday." }
+  const finished = finishBrowserTask(claim.state, report)
+  assert.equal(finished.queue[0].status, "done")
+  assert.equal(finished.queue[0].result, report.result)
+  assert.equal(finished.scans, scans)
+  assert.equal(finished.items[0].closedAt, null)
+  assert.equal(finishBrowserTask(claim.state, report, Date.now(), true).queue[0].status, "needs-review")
+})
+
+test("Coop asks for the original link, then uses the pasted link and preserves the original request", () => {
+  const initial = ingest(empty, [{ ...first, source: "agent", url: "https://onside.pm/unrelated-summary" }])
+  const state = { ...initial, browserAccess: { profile: "Default" } }
+  const request = "Check the follow-up I shared in the thread."
+  const asked = postThreadMessage(state, request)
+  assert.match(asked.items[0].replies.at(-1).agentReply, /paste the link to the original thread/)
+  assert.equal(asked.scans, undefined)
+  assert.deepEqual(asked.queue, [])
+  assert.equal(pendingContextReply(asked.items[0]), undefined)
+  const url = "https://work.slack.com/archives/C123/p123456"
+  const supplied = addContextReply(asked, asked.items[0], { body: url }, { coordinator: true })
+  const answered = supplied.items[0]
+  assert.equal(pastedThreadLink(answered), true)
+  const queued = applyCoordinatorResult(supplied, answered, answered.replies.at(-1).id, [], { operation: "request_review", target: "" })
+  const action = pendingBrowserTask(queued)
+  assert.equal(action.body, request)
+  assert.deepEqual(action.delegation.threadReview, { url, source: "slack" })
+})
+
+test("a thread review asks for one specific link and can wait for Chrome pairing", () => {
+  const initial = ingest(empty, [{ ...first, url: "https://mail.google.com/mail/u/0/#inbox/fixture-message" }])
+  const multiple = postThreadMessage(initial, "Check https://work.slack.com/archives/C123/p12 or https://work.slack.com/archives/C123/p13")
+  assert.deepEqual(multiple.queue, [])
+  assert.match(multiple.items[0].replies.at(-1).agentReply, /paste the link/)
+  const queued = postThreadMessage(initial, "Check the thread.", "", { chromeStatus: "unpaired" })
+  assert.match(queued.items[0].replies.at(-1).agentReply, /Pair this inbox/)
+  assert.equal(expireBrowserTasks(queued, false).queue[0].status, "ready")
+  assert.equal(pendingBrowserTask(queued), undefined)
+  assert.ok(pendingBrowserTask({ ...queued, browserAccess: { profile: "Default" } }))
 })
 
 test("a daily follow-up becomes due at 10 local time and stops at the inclusive end date", () => {
