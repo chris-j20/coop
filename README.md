@@ -1,6 +1,8 @@
-# coop
+# Coop
 
-coop is a local inbox for agent-reviewed messages, commitments, and tasks. It keeps the original excerpts, investigation, private triage, draft replies, and action history together. Codex, Claude, or another local agent reads sources with the tools it already has and submits its findings through the coop CLI.
+Coop brings messages, commitments, and tasks into one local inbox. Use Codex or Claude to review sources, draft replies, and hand off approved work. Each item keeps the original request, evidence, and run history together so you can see what happened and what still needs attention.
+
+Give each inbox its own sources and review schedule, and pair Chrome for read-only investigations in signed-in apps. Review the results in the item, including private file downloads and images you can open in Coop’s gallery.
 
 ## Run locally
 
@@ -20,11 +22,11 @@ npm run build
 npm start
 ```
 
-Open [coop](http://127.0.0.1:4357). Use **Request review** to flag an initial pass for your agent. The default lookback is 60 days and the default review cadence is 30 minutes. Change both in Settings. The HTTP server needs to be running while agents submit work.
+Open [Coop](http://127.0.0.1:4357). Use **Request review** to flag an initial pass for your agent. The default lookback is 60 days and the default review cadence is 30 minutes. Change both in Settings. The HTTP server needs to be running while agents submit work.
 
 Use the inbox switcher at the top left to create or switch inboxes. The default inbox is **Personal**. Each inbox has its own items, queue, history, saved guidance and review settings in the private local dataset.
 
-Use **Settings → Inboxes** to manage folders. To move a folder with its contents and subfolders, choose **Edit** beside it and change its **Parent folder**. To move an item, open it and choose **Move**, then select the destination inbox and folder. In the main Inbox composer, ask coop to add a task, request a review, correct an item, or dismiss it. **Activity** shows recent reviews, handoffs, and manual changes across the current view.
+Use **Settings → Inboxes** to manage folders. To move a folder with its contents and subfolders, choose **Edit** beside it and change its **Parent folder**. To move an item, open it and choose **Move**, then select the destination inbox and folder. In the main Inbox composer, ask Coop to add a task, request a review, correct an item, or dismiss it. **Activity** shows recent reviews, handoffs, and manual changes across the current view.
 
 ## Migrate from Codigest
 
@@ -50,11 +52,11 @@ Coop can open a copy of your Codigest dataset, including its inboxes, items, dra
 
 ## Connect agents
 
-Open **Settings → Agents** to enable ChatGPT or Claude and verify the local connection. Sign in on the computer running coop with `codex login` for ChatGPT or `claude auth login` for Claude Code. Use `COOP_CODEX_BIN` or `COOP_CLAUDE_BIN` if coop needs a specific CLI executable.
+Open **Settings → Agents** to enable ChatGPT or Claude and verify the local connection. Sign in on the computer running Coop with `codex login` for ChatGPT or `claude auth login` for Claude Code. Use `COOP_CODEX_BIN` or `COOP_CLAUDE_BIN` if Coop needs a specific CLI executable.
 
-**Pause all agents** stops coop’s coordinator turns, new job claims, and automatic review requests while keeping provider connections, sources, and schedules saved. Review workers can check `agentsPaused` in the CLI work response before beginning a scan.
+**Pause all agents** stops Coop’s coordinator turns, new job claims, and automatic review requests while keeping provider connections, sources, and schedules saved. Review workers can check `agentsPaused` in the CLI work response before beginning a scan.
 
-Choose a verified provider as the inbox’s orchestrator. **New headless session** starts with your first message to the coordinator. **Use an existing session** checks the ID against the runtime’s local history. Use a Codex thread ID or Claude Code session UUID from the server computer. **Message coop** sends the selected item’s context to that coordinator for a reply or a local update such as completing a task, updating its instructions, or recording activity.
+Choose a verified provider as the inbox’s orchestrator. **New headless session** starts with your first message to the coordinator. **Use an existing session** checks the ID against the runtime’s local history. Use a Codex thread ID or Claude Code session UUID from the server computer. **Message thread** sends the selected item’s context to that coordinator for a reply or a local update such as completing a task, updating its instructions, or recording activity.
 
 For approved tasks, the orchestrator chooses a project thread, a Codex subagent, or a simple direct response. Work requiring a connected source can go to the review or agent queue. The item history shows the handoff, agent messages, and elapsed time. After a Codex turn, review the result before marking the task done.
 
@@ -66,7 +68,7 @@ Enable **Settings → Agents → Test Coop changes on Tailnet** to make that han
 
 Multiple Codex threads can work in the same checkout. They share the working tree. Coop publishes one Tailnet build at a time and checks that the staged build still matches the checkout before publishing it.
 
-For other locations or a custom project name, add `projects.json` to the private coop data directory or set `COOP_PROJECTS_FILE`. Each key is a project ID. Each entry provides a display name, absolute folder path, and optional description. Configured projects take precedence over discovered checkouts. Start Codex Desktop and add the same folders as local projects to group the new threads in its sidebar. Verify ChatGPT in **Settings → Agents** to let coop start Codex threads and subagents.
+For other locations or a custom project name, add `projects.json` to the private Coop data directory or set `COOP_PROJECTS_FILE`. Each key is a project ID. Each entry provides a display name, absolute folder path, and optional description. Configured projects take precedence over discovered checkouts. Start Codex Desktop and add the same folders as local projects to group the new threads in its sidebar. Verify ChatGPT in **Settings → Agents** to let Coop start Codex threads and subagents.
 
 ```json
 {
@@ -76,7 +78,7 @@ For other locations or a custom project name, add `projects.json` to the private
 
 ## Give your agent the workflow
 
-Use **Settings → Sources** to choose apps and save source-specific advice for each inbox. Keep access credentials in the agent’s integrations. Existing agent configuration supplies coverage until sources are saved in coop.
+Use **Settings → Sources** to choose apps and save source-specific advice for each inbox. Keep access credentials in the agent’s integrations. Existing agent configuration supplies coverage until sources are saved in Coop.
 
 Coop schedules reviews for each inbox in **Settings → Reviews**. Set the inbox’s Chrome profile and account instructions in **Settings → Sources → Chrome access**. These instructions apply to both source reviews and Chrome investigations. Source advice still applies when reviewing that specific app. Use a local browser-capable agent as the worker. It can poll `COOP_INBOX=<inbox-id> node server/cli.js claim-scan` and check the claimed source using the returned Chrome guidance, source advice, lookback, and outstanding items. A `null` claim means there is no review for that inbox.
 
@@ -84,11 +86,13 @@ Send a completed claim and its findings to `COOP_INBOX=<same-inbox-id> node serv
 
 For sandboxed workers on the same Mac, Coop supports a private directory for claim and finish requests. Put `{"directory":"/absolute/path/to/private-review-worker"}` in a sibling of the data directory named `<data-directory>.review-worker.json`. Use a directory owned by your user with mode 0700 that the worker can write. Set `COOP_REVIEW_BRIDGE` to that path when calling the CLI. In this mode, `claim-scan` picks the oldest eligible review across inboxes. Set `COOP_INBOX` to the inbox in that claim when calling `finish-scan`.
 
-Use `claim-browser` on that bridge to pick up approved read-only browser investigations as well as source reviews. A job with `kind: "investigation"` includes the task and the inbox’s Chrome access instructions. Report its result with `finish-browser`, passing the returned inbox ID in `COOP_INBOX` and JSON with `actionId`, `claimId`, and `result`. A job with `kind: "source"` uses `finish-scan`. Coop records the investigation and its outcome in Activity.
+Approved read-only Chrome investigations start as soon as the inbox’s paired browser is available. Open local Coop or its HTTPS Tailnet address, choose the inbox, and go to **Settings → Sources → Chrome access → Playwright setup**. Use **Install extension** to add the Playwright Extension in the chosen Chrome profile. Enter the profile, copy its token from the extension’s **Manage clients** page, and paste it into **Playwright connection token**. **Pair Chrome** saves the profile once it verifies the connection. Verify ChatGPT in **Settings → Agents** so Coop can launch the investigation. Coop stores the token privately on the computer running the inbox and returns the result to the assigned task for review.
+
+Keep the scheduled browser worker for source reviews. Existing workers that call `claim-browser` receive source reviews and can report them using `finish-scan`. Use `claim-scan` in new scheduled workers.
 
 `node server/cli.js work` also returns the selected inbox, review request, lookback, outstanding items, replies awaiting review, saved guidance, manual notes awaiting enrichment, and count of actions released for execution. Existing review workers can continue to use it.
 
-The work response includes `sourceCoverage`. When configured, review only enabled sources and follow their advice. A coordinator can also queue a source review from **Message coop**. The pending message appears in `contextReviews`, with `reviewSource` when the request names a specific app. The review worker reports what it checked and any access gaps.
+The work response includes `sourceCoverage`. When configured, review only enabled sources and follow their advice. A coordinator can also queue a source review from **Message thread**. The pending message appears in `contextReviews`, with `reviewSource` when the request names a specific app. The review worker reports what it checked and any access gaps.
 
 The work response also lists the current inbox's `folders`. Include the matching `folderId` when ingesting a reviewed item. Omit it when the correct folder is unclear. A move made from the app takes precedence over later reviews.
 
