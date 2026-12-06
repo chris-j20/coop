@@ -4,6 +4,18 @@ Coop brings messages, commitments, and tasks into one local inbox. Use Codex or 
 
 Give each inbox its own sources and review schedule, and pair Chrome for read-only investigations in signed-in apps. Review the results in the item, including private file downloads and images you can open in Coop’s gallery.
 
+## Screenshots
+
+All screenshots use fictional data.
+
+| Desktop inbox and item | Mobile inbox | Mobile item |
+| --- | --- | --- |
+| <a href="docs/screenshots/coop-inbox-items.png"><img src="docs/screenshots/coop-inbox-items.png" width="540" alt="Coop inbox and the selected pilot item, with its findings and proposed tasks"></a> | <a href="docs/screenshots/coop-mobile-inbox.png"><img src="docs/screenshots/coop-mobile-inbox.png" width="170" alt="Coop mobile inbox grouped by urgency and action status"></a> | <a href="docs/screenshots/coop-mobile-item.png"><img src="docs/screenshots/coop-mobile-item.png" width="170" alt="Coop mobile item with the original message and investigation"></a> |
+
+| Desktop agent chat | Mobile agent chat |
+| --- | --- |
+| <a href="docs/screenshots/coop-agent-chat.png"><img src="docs/screenshots/coop-agent-chat.png" width="700" alt="Coop agent chat about the pilot blockers and a draft customer update"></a> | <a href="docs/screenshots/coop-mobile-agent-chat.png"><img src="docs/screenshots/coop-mobile-agent-chat.png" width="200" alt="The same Coop agent chat in the mobile layout"></a> |
+
 ## Run locally
 
 You need Node.js 22.12 or newer and Git.
