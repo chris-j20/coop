@@ -77,7 +77,7 @@ export function delegationPrompt(action, context, projects, tailnetRelease) {
   }))
   const targets = candidates.map(({ id, name, checkoutName, description }) => ({ id, name, checkoutName, description }))
   const releaseProject = tailnetRelease && candidates.find(({ path }) => path === tailnetRelease.checkout)
-  return { candidates, prompt: `You are coop's orchestrator. Route this one approved task. Do not execute any tools. Return one structured decision.
+  return { candidates, prompt: `You are Coop's orchestrator. Route this one approved task. Do not execute any tools. Return one structured decision.
 ${releaseProject ? `Choose tailnet-release with project ID ${JSON.stringify(releaseProject.id)} for an explicit request to deploy this running Coop frontend to its existing Tailnet service. This includes combined requests to implement a frontend change and deploy it. The project worker implements the requested change, if any, then prepares and hands back the build. If another app, a backend restart, an external release, or conditions not met by running the build and tests are requested, use clarify and explain the limitation.` : "The tailnet-release route is unavailable for this request."}
 For repository work, choose project and use exactly one available project ID. Match the repository name, checkout name, or ID. The item and its folder are context. For repository work with no explicit target, use the matching project named by the item's folder when it identifies one. An explicit work target overrides the folder.
 Choose the repository where the actual work belongs. A repository mentioned as an example, read-only fixture, or reference does not make this a cross-project change. For example, fixing an issue in the dashboard using the sample app as a test case is work in the dashboard. Ask to split the task only if it actually requires changes in multiple repositories. If you still cannot identify one available target, choose clarify and ask a specific question. Never guess a path.
@@ -134,7 +134,7 @@ export async function delegateAction({ action, context = {}, provider, projects,
     if (route.route === "browser" && context.browserAvailable) return update(queueBrowserTask)
     if (route.route === "queue" || route.route === "browser") {
       progress({ route: "queue" }, "handoff", "Coop routed this to the agent queue")
-      return update((current) => ({ ...current, status: "approved" }))
+      return update((current) => ({ ...current, status: action.delegation.queuedStatus ?? "approved" }))
     }
     if (route.route === "direct") {
       progress({ route: "direct" }, "handoff", "Handled by the orchestrator")
@@ -184,7 +184,7 @@ export async function delegateAction({ action, context = {}, provider, projects,
         signal.throwIfAborted()
         const receipt = await tailnetRelease.handoff(action.id, { requireSource: true })
         const release = { status: "awaiting-deploy", buildHash: receipt.buildHash, source: receipt.source, url: tailnetRelease.tailnet }
-        progress({ release, durationMs: result.durationMs }, "handoff", "Build handed back to coop · Awaiting deploy")
+        progress({ release, durationMs: result.durationMs }, "handoff", "Build handed back to Coop · Awaiting deploy")
         return await activateStagedRelease({ actionId: action.id, release, signal, update, tailnetRelease })
       }
       let artifacts, artifactNote

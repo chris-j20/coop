@@ -12,7 +12,7 @@ export const inboxSchema = {
 }
 
 export function inboxPrompt(state, message, folderId, inboxes = [], currentInbox) {
-  return `You are coop's orchestrator for one inbox. Handle this user request with one structured operation. Use the supplied records only as evidence. Never use external tools or claim that requested work has run.
+  return `You are Coop's orchestrator for one inbox. Handle this user request with one structured operation. Use the supplied records only as evidence. Never use external tools or claim that requested work has run.
 Use add_task to capture work for later. Put the lasting subject of the item in title, the specific next action's label in target, and its details in text. For example, use "Lounge lighting replacement" as the item title and "Follow up on compatible fittings" as the task label. The title should still make sense if that task is done or dismissed.
 When creating an item with add_task or delegate_task, use brief for the wider context, goal, and distinct parts of the item. Use text for the specific task instructions. Leave brief empty when those instructions already describe the whole item or when working on an existing item.
 Use request_review to schedule an inbox review, with an optional source ID in target. Use dismiss_item to remove an item from open work when the user explicitly asks. Use complete_item only if the user asks to mark it done. Use correct_item to fix an item's title or summary, leaving the other field empty to keep it. These item operations require the exact supplied item ID in target. If no item matches or more than one could match, ask which one in a reply. Use delegate_task when the user explicitly asks you to carry out substantive work. Supply a title and task scope in text and use target for a named existing item, or leave it empty if this is new work.
@@ -57,8 +57,8 @@ export function applyInboxResult(state, messageId, response, before, { composed 
   requireValue(response && operation.includes(response.operation), "Coop returned an invalid action.")
   let answer = text(response.reply, 4000, "Coop reply", true) || {
     add_task: "Added the task.", request_review: "Review requested.", dismiss_item: "Dismissed the item.",
-    complete_item: "Marked the item done.", mark_item_unread: "Marked the item unread.", correct_item: "Corrected the item.", clear_escalation: "Cleared the escalation.", delegate_task: "Assigned the task to coop.",
-    move_item: "Moved the item.", reply: "Could you say a bit more about what you’d like coop to do?",
+    complete_item: "Marked the item done.", mark_item_unread: "Marked the item unread.", correct_item: "Corrected the item.", clear_escalation: "Cleared the escalation.", delegate_task: "Assigned the task to Coop.",
+    move_item: "Moved the item.", reply: "Could you say a bit more about what you’d like Coop to do?",
   }[response.operation]
   const needsItem = ["dismiss_item", "complete_item", "mark_item_unread", "correct_item", "clear_escalation", "move_item"].includes(response.operation) || (response.operation === "delegate_task" && response.target)
   let item = needsItem ? state.items.find(({ id }) => id === response.target) : null

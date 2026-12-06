@@ -6,7 +6,7 @@ import { join } from "node:path"
 import test from "node:test"
 import { actionIsReady, addActionNextSteps, addContextReply, addManual, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, expireSchedules, finishAction, finishManually, ingest, makeAction, moveItem, patchItem, recordReview, recoverOpeningRequests, resolveDelegationReview, resolveDeployment, scheduleTask } from "./digest.js"
 import { delegationReviewReason, isCurrentAction, isUpcomingTask, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
-import { applyCoordinatorResult, coordinatorPrompt, coordinatorTasks } from "./coordinator.js"
+import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorTasks } from "./coordinator.js"
 import { applyInboxResult, inboxPrompt } from "./inbox-coordinator.js"
 import { capturedBrief, conversationEntries, groupReplyEffects, groupTimelineTimes } from "../shared/conversation.js"
 import { nextFollowUp } from "../shared/follow-ups.js"
@@ -21,6 +21,42 @@ const first = {
   messages: [{ id: "gmail:message1", body: "Can you book Thursday?", author: "Riley", date: "2026-05-01T01:00:00Z" }],
   draft: "Thursday works.", recipient: "Riley",
 }
+
+test("Coop can hand off an already released task once using its existing approval", () => {
+  const source = { ...first, recommendations: [{ id: "agenda", kind: "task", title: "Prepare an agenda", body: "Outline the visit topics." }] }
+  const initial = ingest(empty, [source])
+  const recommendation = initial.items[0].recommendations[0]
+  const waiting = { ...makeAction(initial.items[0], { recommendationId: recommendation.id, basis: recommendation.basis }), status: "ready" }
+  const posted = addContextReply({ ...initial, queue: [waiting] }, initial.items[0], { body: "Yes, assign it." }, { coordinator: true })
+  const item = posted.items[0]
+  const replyId = item.replies[0].id
+  const tasks = coordinatorTasks(item, posted.queue)
+  const target = String(tasks.findIndex(({ task }) => task.id === waiting.id) + 1)
+  assert.match(coordinatorPrompt(item, tasks, item.replies[0].body), /"status":"ready","canDelegate":true/)
+  const response = { operation: "delegate_task", target, reply: "I’ll assign the agenda." }
+  const result = applyCoordinatorResult(posted, item, replyId, tasks, response)
+  const [assigned] = result.queue
+  assert.equal(result.queue.length, 1)
+  assert.equal(assigned.id, waiting.id)
+  assert.equal(assigned.date, waiting.date)
+  assert.equal(assigned.body, waiting.body)
+  assert.equal(assigned.status, "claimed")
+  assert.equal(assigned.delegation.replyId, replyId)
+  assert.equal(assigned.delegation.queuedStatus, "ready")
+  assert.throws(() => applyCoordinatorResult(result, item, replyId, tasks, response), /no longer available to assign/)
+  const previousEvents = [{ type: "handoff", text: "Coop routed this to the agent queue" }]
+  const claim = claimQueuedTask(item, [{ ...waiting, delegation: { route: "queue", events: previousEvents } }], waiting.id)
+  assert.equal(claim.delegation.events, previousEvents)
+  assert.equal(claim.delegation.route, undefined)
+  for (const action of [
+    { ...waiting, status: "cancelled" },
+    { ...waiting, requiresHuman: true },
+    { ...waiting, basis: "superseded" },
+    { ...waiting, delegation: { route: "browser" } },
+  ]) {
+    assert.throws(() => claimQueuedTask(item, [action], waiting.id), /no longer available to assign/)
+  }
+})
 
 test("clearing escalation preserves deadlines and records which due date was acknowledged", () => {
   const dueAt = new Date(Date.now() - 86_400_000).toISOString()

@@ -28,6 +28,12 @@ export function openInboxes(store) {
   const primary = () => info({ ...personal, name: store.get().personalName || personal.name, color: store.get().personalColor })
   const list = () => [primary(), ...additional().map(info)]
 
+  function unreadCount() {
+    const state = store.get()
+    const count = (inbox) => Object.keys(inbox.unreadItems ?? {}).length
+    return (state.inboxes ?? []).reduce((total, inbox) => total + count(inbox.state), count(state))
+  }
+
   function get(id = personal.id) {
     if (id === personal.id) return {
       info: primary(),
@@ -139,5 +145,5 @@ export function openInboxes(store) {
     return { id: itemId, inboxId: destinationId, folderId, ...(item.closedAt && { closed: true }) }
   }
 
-  return { get, list, listDeleted: () => deleted().map(info), create, update, remove, restore, saveStates, transfer, move }
+  return { get, list, listDeleted: () => deleted().map(info), unreadCount, create, update, remove, restore, saveStates, transfer, move }
 }

@@ -39,12 +39,13 @@ function browserResult(action, result, finishedAt) {
   return { ...rest, status: "needs-review", result, finishedAt, delegation: { ...action.delegation, finishedAt } }
 }
 
-export function finishBrowserTask(state, report, at = Date.now()) {
+export function finishBrowserTask(state, report, at = Date.now(), retryable = false) {
   const action = state.queue.find((entry) => entry.id === report?.actionId)
   requireValue(action?.delegation?.route === "browser" && action.status === "claimed" && report.claimId === action.claimId &&
     Date.parse(action.claimedAt) + leaseMs > at, "This Chrome investigation claim is no longer active.")
   const result = text(report.result, 12_000, "Investigation result")
   const finished = browserResult(action, result, new Date(at).toISOString())
+  if (retryable) finished.delegation.retryable = true
   return { ...state, queue: state.queue.map((entry) => entry === action ? finished : entry) }
 }
 

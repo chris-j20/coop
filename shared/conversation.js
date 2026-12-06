@@ -80,7 +80,7 @@ export function conversationEntries(item, actions, pending) {
     if (action.dismissal && !represented) add("task-dismissed", action.id, action.dismissal.at, { ...action.dismissal, title: action.title })
     if (action.delegation) {
       const { events, startedAt, durationMs, finishedAt } = action.delegation
-      add("delegation", action.id, action.date, action, { replyId: action.delegation.replyId })
+      add("delegation", action.id, action.delegation.assignedAt || action.date, action, { replyId: action.delegation.replyId })
       for (const [index, entry] of events.entries()) {
         add(entry.type === "message" ? "delegate-message" : "delegate-activity", `${action.id}:${entry.id ?? index}`, entry.at, { ...entry, action })
       }

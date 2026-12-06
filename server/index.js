@@ -1,6 +1,6 @@
 import express from "express"
 import { randomUUID, timingSafeEqual } from "node:crypto"
-import { existsSync, mkdtempSync, realpathSync } from "node:fs"
+import { mkdtempSync, realpathSync } from "node:fs"
 import { createServer } from "node:http"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
@@ -14,8 +14,9 @@ import { claimSource, expireSourceClaim, finishSource, sourceReviewActive, sourc
 import { createSourceIdentityLookup } from "./source-identity.js"
 import { pollReviewBridge } from "./review-bridge.js"
 import { browserTaskActive, claimBrowserTask, expireBrowserTasks, finishBrowserTask, pendingBrowserTask } from "./browser-tasks.js"
+import { chromePairing, openChromeConnections, runChromeInvestigation, verifyChromeConnection } from "./chrome-worker.js"
 import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
-import { applyCoordinatorResult, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator } from "./coordinator.js"
+import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator } from "./coordinator.js"
 import { activateStagedRelease, delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
 import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, cancelAction, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text } from "./digest.js"
@@ -38,6 +39,8 @@ const server = createServer(app)
 const api = express.Router()
 const coordinatorRuns = new Map()
 const delegatedRuns = new Map()
+const chromeConnections = openChromeConnections(store.folder + ".chrome-connections.json")
+let chromeRun
 const sourceIdentity = createSourceIdentityLookup()
 const localProjects = () => demoMode ? new Map() : loadProjects(directory, root)
 app.disable("x-powered-by")
@@ -54,19 +57,21 @@ app.use((req, res, next) => {
   const forwardedHost = req.get("x-forwarded-host")?.toLowerCase()
   const host = forwardedHost || directHost
   const local = !forwardedHost && localHosts.has(directHost)
+  const tailnetHttps = Boolean(forwardedHost && req.get("x-forwarded-proto") === "https")
   res.locals.coopLocal = local
+  res.locals.coopSecure = local || tailnetHttps
   if (!local) {
     if (!tailnetHosts.has(host)) return res.status(403).json({ error: "Host is not allowed." })
     // Serve replaces these headers, and the backend only listens on loopback.
-    const signedIn = tailnetUser && forwardedHost && req.get("x-forwarded-proto") === "https" &&
+    const signedIn = tailnetUser && tailnetHttps &&
       req.get("tailscale-user-login")?.toLowerCase() === tailnetUser
     if (!signedIn) {
-      if (!password) return res.status(403).json({ error: "Open coop using your authorized Tailscale account." })
+      if (!password) return res.status(403).json({ error: "Open Coop using your authorized Tailscale account." })
       const expected = Buffer.from("Basic " + Buffer.from("coop:" + password).toString("base64"))
       const actual = Buffer.from(req.get("authorization") || "")
       if (actual.length !== expected.length || !timingSafeEqual(expected, actual)) {
         res.set("WWW-Authenticate", 'Basic realm="coop", charset="UTF-8"')
-        return res.status(401).send("Sign in to coop.")
+        return res.status(401).send("Sign in to Coop.")
       }
     }
   }
@@ -74,7 +79,7 @@ app.use((req, res, next) => {
     const origin = req.get("origin")
     const expectedOrigin = (local ? "http://" : "https://") + host
     if ((origin && origin !== expectedOrigin) || req.get("sec-fetch-site") === "cross-site" || req.get("x-coop-client") !== "1") {
-      return res.status(403).json({ error: "Use the same-origin coop app or local CLI." })
+      return res.status(403).json({ error: "Use the same-origin Coop app or local CLI." })
     }
   }
   res.set({ "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" })
@@ -104,6 +109,28 @@ api.post("/inboxes/:id/restore", (req, res) => {
 })
 api.get("/attachments/:id", (req, res, next) => serveAttachment(store.folder, req, res, next))
 api.get("/source-identity", async (req, res) => res.json(await sourceIdentity(req.query.origin)))
+api.get("/notifications", (req, res) => {
+  const cursor = now()
+  const after = typeof req.query.after === "string" ? Date.parse(req.query.after) : NaN
+  let count = 0
+  let location = null
+  if (Number.isFinite(after)) {
+    const since = new Date(after).toISOString()
+    for (const { id: inboxId } of inboxes.list()) {
+      const state = inboxes.get(inboxId).get()
+      for (const item of state.items) {
+        if (item.closedAt || !Object.hasOwn(state.unreadItems ?? {}, item.id)) continue
+        // The first event travels with the item, even when it moves between inboxes.
+        const firstEvent = item.activity?.at(-1)
+        if (firstEvent?.date >= since && firstEvent.date < cursor && /^(Reviewed by agent|Added by (?:coop|you))$/.test(firstEvent.text)) {
+          count++
+          if (count === 1) location = { id: item.id, inboxId }
+        }
+      }
+    }
+  }
+  res.json({ cursor, count, item: count === 1 ? location : null })
+})
 api.use((req, res, next) => {
   const inbox = inboxes.get(req.get("X-Coop-Inbox"))
   if (!inbox) return res.status(404).json({ error: "Unknown inbox. Check its ID and try again." })
@@ -121,7 +148,8 @@ function status(inbox) {
   const { sourceReview, ...state } = inbox.get()
   const items = recoverOpeningRequests(state.items, inboxes.list().map(({ id }) => id === inbox.info.id ? state : inboxes.get(id).get()))
   const turn = coordinatorRuns.get(inbox.info.id)
-  return { ...state, items, demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
+  return { ...state, items, unreadCount: inboxes.unreadCount(), demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
+    chromePaired: Boolean(chromeConnections.get(inbox.info.id, state.browserAccess?.profile)),
     sourceSync: sourceStatus({ ...state, sourceReview }, agentsPaused()),
     coordinatorBusy: Boolean(turn), coordinatorWorkingOn: turn?.itemId ?? null, coordinatorMessageId: turn?.messageId ?? null }
 }
@@ -192,12 +220,14 @@ api.patch("/agents/pause", (req, res) => {
   requireValue(typeof paused === "boolean", "Choose whether to pause agents.")
   store.save({ ...store.get(), agentsPaused: paused }, paused ? "Pause all agents" : "Resume all agents")
   if (paused) for (const controller of [...delegatedRuns.values(), ...Array.from(coordinatorRuns.values(), (turn) => turn.controller)]) controller.abort()
+  if (paused) chromeRun?.abort()
   if (paused) for (const { id } of inboxes.list()) {
     const inbox = inboxes.get(id)
     const state = inbox.get()
     const next = expireBrowserTasks(expireSourceClaim(state, Date.now(), true), true)
     if (next !== state) inbox.save(next, "Pause browser work")
   }
+  if (!paused) startPendingChromeTask()
   res.json(agentSettings(req.inbox))
 })
 
@@ -476,7 +506,7 @@ api.post("/items/:id/read", (req, res) => {
   requireValue(typeof version === "string" && version, "Provide the item version you read.")
   if (state.unreadItems?.[id] !== version) return res.json({ read: false })
   req.inbox.save(clearUnread(state, id), "Mark item read")
-  res.json({ read: true })
+  res.json({ read: true, unreadCount: inboxes.unreadCount() })
 })
 
 api.post("/items/:id/unread", (req, res) => {
@@ -542,27 +572,52 @@ function finishInboxSource(inbox, report) {
   requireValue(!agentsPaused(), "Resume agents before reporting a source review.")
   const next = finishSource(inbox.get(), report)
   inbox.save(next, "Record browser source review")
+  queueMicrotask(startPendingChromeTask)
   return next.scans
+}
+
+function startPendingChromeTask() {
+  if (demoMode || chromeRun || !activeConnection({ provider: "chatgpt" })) return
+  try {
+    const open = inboxes.list().map(({ id }) => {
+      const inbox = inboxes.get(id)
+      return { id, inbox, state: inbox.get() }
+    })
+    if (open.some(({ state }) => sourceReviewActive(state) || browserTaskActive(state))) return
+    const pending = open.map((entry) => ({ ...entry, action: pendingBrowserTask(entry.state),
+      connection: chromeConnections.get(entry.id, entry.state.browserAccess?.profile) }))
+      .filter(({ action, connection }) => action && connection)
+      .sort((a, b) => (a.action.delegation.assignedAt ?? a.action.date).localeCompare(b.action.delegation.assignedAt ?? b.action.date))[0]
+    if (!pending) return
+    const { inbox, state, action, connection } = pending
+    const claim = claimBrowserTask(state, action)
+    const item = getItem(state, action.itemId)
+    const work = { ...claim.work, itemTitle: item.title, source: item.source, sourceUrl: item.url || item.messages?.findLast((entry) => entry.url)?.url }
+    inbox.save(claim.state, "Start assigned Chrome investigation")
+    const controller = new AbortController()
+    chromeRun = controller
+    const recordResult = ({ result, retryable }) => {
+      const current = inbox.get()
+      if (!current.queue.some((entry) => entry.id === work.actionId && entry.claimId === work.claimId)) return
+      const next = finishBrowserTask(current, { actionId: work.actionId, claimId: work.claimId, result }, Date.now(), retryable)
+      inbox.save(next, "Record assigned Chrome investigation")
+    }
+    void runChromeInvestigation(work, connection, controller.signal)
+      .catch(() => ({ result: "Coop couldn’t verify this investigation in Chrome. Check the paired profile in Settings → Sources and try again.", retryable: true }))
+      .then(recordResult)
+      .catch(() => console.error("Could not record the assigned Chrome investigation."))
+      .finally(() => { chromeRun = undefined; startPendingChromeTask() })
+  } catch {
+    console.error("Could not start the assigned Chrome investigation.")
+  }
 }
 
 function handleReviewWorker(request) {
   const command = request?.command
   if (command === "claim-scan" || command === "claim-browser") {
-    if (agentsPaused()) return null
+    if (agentsPaused() || chromeRun) return null
     const all = inboxes.list().map(({ id }) => inboxes.get(id))
     if (all.some((inbox) => sourceReviewActive(inbox.get()) || browserTaskActive(inbox.get()))) return null
-    if (command === "claim-browser") {
-      const pending = all.map((inbox) => ({ inbox, state: inbox.get() }))
-        .map((entry) => ({ ...entry, action: pendingBrowserTask(entry.state) }))
-        .filter(({ action }) => action)
-        .sort((a, b) => a.action.date.localeCompare(b.action.date))[0]
-      if (pending) {
-        const { inbox, state, action } = pending
-        const claim = claimBrowserTask(state, action)
-        inbox.save(claim.state, "Start Chrome investigation")
-        return { inbox: inbox.info, ...claim.work }
-      }
-    }
     const pending = all
       .filter((inbox) => inbox.get().scans.requestedAt)
       .sort((a, b) => a.get().scans.requestedAt.localeCompare(b.get().scans.requestedAt))
@@ -579,6 +634,7 @@ function handleReviewWorker(request) {
     requireValue(!agentsPaused(), "Resume agents before reporting a Chrome investigation.")
     const next = finishBrowserTask(inbox.get(), request.report)
     inbox.save(next, "Record Chrome investigation result")
+    queueMicrotask(startPendingChromeTask)
     return { recorded: true }
   }
   return finishInboxSource(inbox, request.report)
@@ -586,7 +642,7 @@ function handleReviewWorker(request) {
 
 api.post("/scan/claim", (req, res) => {
   requireValue(res.locals.coopLocal && !demoMode, "Use the local Coop CLI to claim a source review.")
-  const chromeBusy = inboxes.list().some(({ id }) => browserTaskActive(inboxes.get(id).get()))
+  const chromeBusy = chromeRun || inboxes.list().some(({ id }) => browserTaskActive(inboxes.get(id).get()))
   res.json(agentsPaused() || chromeBusy ? null : claimInboxSource(req.inbox))
 })
 
@@ -632,6 +688,38 @@ api.patch("/settings/sources", (req, res) => {
   res.json(sourceCoverage)
 })
 
+api.post("/settings/chrome-connection", async (req, res) => {
+  requireValue(res.locals.coopSecure && !demoMode, "Pair Chrome from local Coop or its HTTPS Tailnet address.")
+  const savedProfile = req.inbox.get().browserAccess?.profile
+  const profile = text(req.body?.profile, 120, "Chrome profile")
+  requireValue(!chromeRun && !inboxes.list().some(({ id }) => {
+    const state = inboxes.get(id).get()
+    return sourceReviewActive(state) || browserTaskActive(state)
+  }), "Wait for the current Chrome work to finish, then pair this profile.")
+  const connection = chromePairing(profile, req.body.token)
+  const controller = new AbortController()
+  chromeRun = controller
+  try {
+    requireValue(await verifyChromeConnection(connection, controller.signal), "Coop couldn’t connect. Check that the token is from the selected Chrome profile and try again.")
+    const state = req.inbox.get()
+    requireValue(state.browserAccess?.profile === savedProfile, "The inbox’s Chrome profile changed. Pair the current profile.")
+    if (profile !== savedProfile) {
+      req.inbox.save({ ...state, browserAccess: { profile, guidance: state.browserAccess?.guidance ?? "" } }, "Set Chrome profile during Playwright pairing")
+    }
+    chromeConnections.pair(req.inbox.info.id, connection)
+  } finally {
+    chromeRun = undefined
+    startPendingChromeTask()
+  }
+  res.json({ paired: true })
+})
+
+api.delete("/settings/chrome-connection", (req, res) => {
+  requireValue(res.locals.coopSecure && !demoMode, "Disconnect Chrome from local Coop or its HTTPS Tailnet address.")
+  chromeConnections.unpair(req.inbox.info.id)
+  res.json({ paired: false })
+})
+
 function proposedAction(state, input) {
   const item = { ...getItem(state, input?.itemId) }
   const action = makeAction(item, input)
@@ -660,11 +748,14 @@ function startDelegation(inbox, action, provider) {
   const replyId = action.delegation.replyId
   const request = replyId && (item?.replies?.find(({ id }) => id === replyId) ?? snapshot.inboxMessages?.find(({ id }) => id === replyId))
   const context = { itemTitle: item?.title, folder: folder?.path, request: request?.body, approvedProposal: action.delegation.approvedProposal,
-    browserAvailable: Boolean(snapshot.browserAccess?.profile && existsSync(browserWorkerFile)) }
-  runDelegatedWork(inbox, action.id, (signal, update) => delegateAction({ action, context, provider, projects: localProjects(), tailnetRelease,
-    attachmentDirectory: store.folder,
-    automaticTailnetRelease: () => store.get().automaticTailnetRelease === true,
-    codexReady: () => Boolean(activeConnection({ provider: "chatgpt" })), signal, update, demo: demoMode }))
+    browserAvailable: Boolean(snapshot.browserAccess?.profile) }
+  runDelegatedWork(inbox, action.id, async (signal, update) => {
+    await delegateAction({ action, context, provider, projects: localProjects(), tailnetRelease,
+      attachmentDirectory: store.folder,
+      automaticTailnetRelease: () => store.get().automaticTailnetRelease === true,
+      codexReady: () => Boolean(activeConnection({ provider: "chatgpt" })), signal, update, demo: demoMode })
+    if (pendingBrowserTask(inbox.get())) startPendingChromeTask()
+  })
 }
 
 for (const { id } of inboxes.list()) {
@@ -711,6 +802,19 @@ api.post("/queue/manual", (req, res) => {
   const state = req.inbox.get()
   const { item, action } = proposedAction(state, req.body)
   res.status(201).json(recordManualCompletion(req.inbox, state, item, { ...action, assignedTo: "user" }))
+})
+
+api.post("/queue/:id/assign", (req, res) => {
+  requireValue(!agentsPaused(), "Resume agents before assigning work.")
+  const state = req.inbox.get()
+  requireValue(activeConnection(state.orchestrator), "Set up the coordinator in this inbox’s settings to assign work.")
+  const waiting = state.queue.find((entry) => entry.id === req.params.id)
+  requireValue(waiting, "Unknown action.")
+  const action = claimQueuedTask(getItem(state, waiting.itemId), state.queue, waiting.id)
+  const queue = state.queue.map((entry) => entry === waiting ? action : entry)
+  req.inbox.save({ ...state, queue }, "Assign queued task to Coop")
+  startDelegation(req.inbox, action, state.orchestrator.provider)
+  res.json(action)
 })
 
 api.post("/queue/:id/manual", (req, res) => {
@@ -835,7 +939,7 @@ api.post("/queue/:id/cancel", (req, res) => {
   res.json(status(req.inbox))
 })
 
-app.use("/api", (_, res) => res.status(404).json({ error: "Unknown coop endpoint." }))
+app.use("/api", (_, res) => res.status(404).json({ error: "Unknown Coop endpoint." }))
 if (dev) {
   const { createServer: createViteServer } = await import("vite")
   const vite = await createViteServer({ root, server: { middlewareMode: true, hmr: { server }, allowedHosts: [...tailnetHosts] } })
@@ -849,7 +953,7 @@ if (dev) {
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error)
   if (!error.status) console.error(error.message)
-  res.status(error.status || 500).json({ error: error.status ? error.message : "coop could not save the update. Check the server log." })
+  res.status(error.status || 500).json({ error: error.status ? error.message : "Coop could not save the update. Check the server log." })
 })
 
 const startedAt = now()
@@ -872,6 +976,7 @@ function tick() {
     }
   }
   if (!demoMode) {
+    startPendingChromeTask()
     try { pollReviewBridge(browserWorkerFile, handleReviewWorker) }
     catch (error) { console.error("Review worker: " + error.message) }
   }
@@ -883,6 +988,7 @@ server.on("listening", () => console.log("coop at http://127.0.0.1:" + port + (d
 server.on("error", (error) => { console.error(error.message); process.exitCode = 1; clearInterval(interval); store.close() })
 for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
   clearInterval(interval)
+  chromeRun?.abort()
   store.close()
   process.exit(0)
 })

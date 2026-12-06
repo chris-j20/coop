@@ -3,7 +3,7 @@ import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import Markdown from "react-markdown"
 import { useDefaultLayout } from "react-resizable-panels"
-import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, Link, ListFilter, ListTodo, LoaderCircle, PersonStanding, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
+import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, Link, ListFilter, ListTodo, LoaderCircle, PersonStanding, Pipette, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -17,11 +17,13 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { AgentSettings } from "@/components/agent-settings"
-import { awaitsDeployment, delegationReviewReason, hasItemActions, isActiveAction, isUpcomingTask, itemDeadline, itemRecommendations, itemThemes, legacyHandoffFailure, manualUnreadPrefix, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
+import { awaitsDeployment, canDelegateQueuedTask, delegationReviewReason, hasItemActions, isActiveAction, isUpcomingTask, itemDeadline, itemRecommendations, itemThemes, legacyHandoffFailure, manualUnreadPrefix, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { capturedBrief, conversationEntries, groupReplyEffects, groupTaskChanges, groupTimelineTimes, reviewHistory, taskActivityParts } from "../shared/conversation.js"
 import { folderPaths, folderSubtreeIds, folderTree } from "../shared/folders.js"
 import { attachmentImages, attachmentLimits, maxAttachmentBytes, maxAttachments, maxMessageAttachmentBytes } from "../shared/attachments.js"
 import { allInboxesId, inboxPath, itemPath, readRoute } from "../shared/routes.js"
+import { useItemNotifications } from "./item-notifications.js"
+import { applyTint, readTint, saveTint, tintContrast, tintPresets } from "./primary-tint.js"
 import { taskSource } from "./task-source.js"
 import "@fontsource-variable/geist"
 import "./index.css"
@@ -34,6 +36,9 @@ const actionStatuses = {
   approved: ["Approved", "indigo"], ready: ["Ready for agent", "indigo"], scheduled: ["Scheduled", "indigo"], claimed: ["In progress", "indigo"],
   done: ["Work done", "green"], expired: ["Ended", "muted"], "needs-review": ["Needs review", "amber"], skipped: ["Skipped", "muted"], cancelled: ["Cancelled", "muted"], dismissed: ["Dismissed", "muted"],
 }
+const waitingForChrome = (action) => action.status === "ready" && action.delegation?.route === "browser"
+const chromeWaitingStatus = ["Waiting for Chrome", "indigo"]
+const actionStatus = (action) => waitingForChrome(action) ? chromeWaitingStatus : actionStatuses[action.status]
 const manualStatus = ["Done", "green"]
 const releaseStatuses = { "awaiting-deploy": ["Awaiting deploy", "amber"], "awaiting-backend-deploy": ["Awaiting backend deploy", "amber"], "rebuild-required": ["Rebuild required", "amber"], deployed: ["Deployed", "green"] }
 function releaseStatus(action) {
@@ -51,7 +56,10 @@ const runNotDone = (action) => action?.status === "needs-review" && action.deleg
 const dispositions = ["Must act", "Can contribute", "FYI", "Ignored"]
 const processedDispositions = dispositions.slice(1)
 const allInboxes = { id: allInboxesId, name: "All inboxes" }
-const actorNames = { coop: "coop", codex: "Codex", subagent: "Subagent", task: "Task" }
+const actorNames = { coop: "Coop", codex: "Codex", subagent: "Subagent", task: "Task" }
+const actorName = (actor) => actor === "coop" ? actorNames.coop : actor
+const activityLabel = (value) => value.startsWith("coop logged:")
+  ? value.replace(/^coop/, "Coop") : value.replace(/ by coop(?=:|$)/, " by Coop")
 const allFolders = ":all-folders"
 const rootFolder = ":root"
 const inboxColors = ["#e98b7c", "#7da9ed", "#79c79b", "#ad96e5", "#ddc153", "#e8a66c", "#df8cb8", "#72c4c6"]
@@ -76,7 +84,7 @@ try {
 function updateAppearance() {
   const dark = appearance === "dark" || (appearance === "system" && systemDark.matches)
   document.documentElement.classList.toggle("dark", dark)
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#191b21" : "#f7f8fb")
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#191919" : "#fafafa")
 }
 
 function setAppearance(value) {
@@ -183,7 +191,7 @@ async function api(path, { method = "GET", body, inbox } = {}) {
   })
   if (!response.ok) {
     const result = await response.json().catch(() => ({}))
-    throw new Error(result.error || "coop could not finish the request.")
+    throw new Error(result.error || "Coop could not finish the request.")
   }
   return response.json()
 }
@@ -209,8 +217,11 @@ function visibleItem(item, state, inbox) {
   values.upcomingTasks = values.pending.filter((entry) => isUpcomingTask(entry, at))
   values.actionable = values.pending.filter((entry) => !isUpcomingTask(entry, at))
   values.coordinatorReady = state.coordinatorReady
+  values.chromePaired = state.chromePaired
   values.unread = typeof state.unreadItems?.[item.id] === "string"
-  values.working = state.coordinatorWorkingOn === item.id || state.queue.some((entry) => entry.itemId === item.id && entry.status === "claimed")
+  values.working = state.coordinatorWorkingOn === item.id || itemActions.some((entry) => entry.status === "claimed")
+  values.waitingForChrome = itemActions.some(waitingForChrome)
+  values.waitingForWorker = itemActions.some((entry) => ["approved", "ready"].includes(entry.status) && !requiresHuman(entry))
   const appointment = item.closedBy !== "dismissed" && Date.parse(values.appointmentAt) > at ? values.appointmentAt : null
   const nextTask = values.upcomingTasks.map((entry) => entry.availableAt).sort()[0]
   const actions = itemActions.filter((entry) => !["cancelled", "dismissed"].includes(entry.status))
@@ -243,6 +254,8 @@ function workLabel(item, actions) {
   if (item.closedAt) return ["Completed", "green"]
   if (releaseStatus(recent)) return releaseStatus(recent)
   if (item.working) return [<><LoaderCircle aria-hidden="true" /><span className="sr-only">Working</span></>, "working"]
+  if (item.waitingForChrome) return item.chromePaired ? chromeWaitingStatus : ["Pair Chrome", "amber"]
+  if (item.waitingForWorker) return ["Queued", "indigo"]
   if (pendingContextReply(item)) return ["Reply awaiting review", "indigo"]
   if (item.reviewCount) return [item.reviewCount + " to review", "amber"]
   const tasks = item.actionable
@@ -258,7 +271,6 @@ function workLabel(item, actions) {
   }
   if (recent?.status === "scheduled") return ["Scheduled", "indigo"]
   if (recent?.status === "claimed") return ["In progress", "indigo"]
-  if (["approved", "ready"].includes(recent?.status)) return ["Queued", "indigo"]
   if ((recent?.status === "needs-review" && !recent.delegation) || recent?.status === "skipped") return ["Needs review", "amber"]
   if (item.enrichment && !item.enrichment.completedAt) return ["Needs enrichment", "muted"]
   if (recent?.status === "done" || recent?.status === "expired") return ["Awaiting follow-up", "muted"]
@@ -326,7 +338,8 @@ function Row({ item, queue, selected, current, onSelect, queueAction, reviewRepl
   const sourceReference = useSourceReference(item.sourceReference)
   const completed = departure ? departure === "Completed" || departure === "Done manually" : showDone
   const label = reviewReply ? ["Reply awaiting review", "indigo"]
-    : queueAction ? (queueAction.completedBy === "user" ? manualStatus : actionStatuses[queueAction.status]) : workLabel(item, queue)
+    : queueAction ? (queueAction.completedBy === "user" ? manualStatus
+      : waitingForChrome(queueAction) && !item.chromePaired ? ["Pair Chrome", "amber"] : actionStatus(queueAction)) : workLabel(item, queue)
   const title = queueAction?.title || item.title
   const context = queueAction ? [queueAction.title ? item.title : "", queueAction.recipient || (queueAction.nextRunAt ? "Next " + dateLabel(queueAction.nextRunAt) : "")].filter(Boolean)
     : reviewReply ? [reviewReply.body.slice(0, 160)] : [item.upcomingAt && (item.upcomingAt === item.appointmentAt ? dateLabel(item.upcomingAt) : taskDate.format(new Date(item.upcomingAt))), sourceReference?.name || item.person || names[item.source]].filter(Boolean)
@@ -413,13 +426,13 @@ function runIdentity(delegation) {
     return { actor: "codex", label: delegation.project ? `Codex · ${delegation.project}` : "Codex project thread" }
   }
   if (delegation.route === "queue") return { actor: "task", label: "Agent queue" }
-  return { actor: "coop", label: "Assigned to coop" }
+  return { actor: "coop", label: "Assigned to Coop" }
 }
 
 function runLabel(action) {
   if (completedWithoutDeploy(action)) return "Completed without deploy"
   if (action.status === "claimed") return "Working"
-  if (action.delegation.route === "browser" && action.status === "ready") return "Waiting for the Chrome agent"
+  if (waitingForChrome(action)) return "Waiting for the Chrome agent"
   if (runNotDone(action)) return "Not done"
   if (releaseStatus(action)) return releaseStatus(action)[0]
   const review = action.delegation.review?.status
@@ -428,7 +441,8 @@ function runLabel(action) {
   return actionStatuses[action.status]?.[0] || "Run ended"
 }
 
-function runOutcome(action) {
+function runOutcome(action, chromePaired) {
+  if (waitingForChrome(action) && !chromePaired) return "Pair this inbox’s Chrome profile in Settings → Sources to start."
   const label = runLabel(action)
   if (label === "Working" || !action.finishedAt) return label
   if (legacyHandoffFailure(action)) return `${label} · ${delegationReviewReason(action)}`
@@ -456,7 +470,7 @@ function runReceipt(action) {
   const subject = review?.subject === "output" ? "Output" : "Run"
   const label = deployment ? { done: "Deployment marked done", dismissed: "Deployment dismissed", deployed: "Deployed" }[status]
     : status === "dismissed" ? `${subject} review dismissed` : `${subject} reviewed`
-  return { at, label: `${label} by ${actor}`, dismissed: status === "dismissed" }
+  return { at, label: `${label} by ${actorName(actor)}`, dismissed: status === "dismissed" }
 }
 
 function RunFollowUp({ action, closed, onDeployment, onReviewRun }) {
@@ -493,6 +507,7 @@ function RunFollowUp({ action, closed, onDeployment, onReviewRun }) {
 }
 
 function ActorIcon({ actor, size = 16 }) {
+  if (actor === "coop") return <img src="/coop.svg" width={size} height={size} alt="" />
   if (actor === "codex") return <img className="codex-app-icon" src={codexAppIcon} width={size} height={size} alt="" />
   const Icon = actor === "subagent" ? Bot : actor === "task" ? ListTodo : Inbox
   return <Icon size={size} aria-hidden="true" />
@@ -502,7 +517,7 @@ function inboxChat(messages = [], recent) {
   const entries = recent && !messages.some(({ id }) => id === recent.id) ? [...messages, recent] : messages
   return entries.flatMap(({ id, date, body, attachments, answer, answerAt }) => [
     { id, at: date, author: "You", text: body, attachments },
-    ...(answer ? [{ id: `${id}:answer`, at: answerAt ?? date, author: "coop", text: answer }] : []),
+    ...(answer ? [{ id: `${id}:answer`, at: answerAt ?? date, author: actorNames.coop, text: answer }] : []),
   ])
 }
 
@@ -631,7 +646,7 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
       const { chats, timeline } = groupRunEntries(conversationEntries(item, actionsByItem.get(item.id) ?? [], []))
       const unviewed = new Set(state.unreadActivity?.[item.id])
       const itemChat = timeline.filter((entry) => ["reply", "agent-reply"].includes(entry.type)).map(({ id, type, at, value }) => ({
-        id, at, author: type === "reply" ? "You" : "coop", text: type === "reply" ? value.body : value.agentReply,
+        id, at, author: type === "reply" ? "You" : actorNames.coop, text: type === "reply" ? value.body : value.agentReply,
         attachments: type === "reply" ? value.attachments : undefined,
       }))
       const replyActivity = itemChat.length ? [{ id: `${item.id}:chat`, itemId: item.id, title: item.title,
@@ -640,14 +655,14 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
       const entry = { id: `${item.id}:${id}`, itemId: item.id, at, detail: item.title, icon: Activity, unread: unviewed.has(id) }
       if (type === "activity") {
         const taskActivity = taskActivityParts(value)
-        return [{ ...entry, title: taskActivity?.title ?? value, taskActivity }]
+        return [{ ...entry, title: taskActivity?.title ?? activityLabel(value), taskActivity }]
       }
       if (type === "task-dismissed") return [{ ...entry, title: `Dismissed task · ${value.title}`, icon: CircleX }]
       if (type === "proposal" && value.dismissal) return [{ ...entry, title: `Dismissed ${value.entry.kind === "reply" ? "draft" : "task"} · ${value.entry.title}`, icon: CircleX }]
       if (type === "delegation") {
         const { actor } = runIdentity(value.delegation)
         const label = runLabel(value)
-        const chat = [{ id: `${id}:assigned`, at, author: "coop", text: "Assigned to coop" }, ...(chats.get(value.id) ?? []).map(({ id, type, at, value }) => {
+        const chat = [{ id: `${id}:assigned`, at, author: actorNames.coop, text: "Assigned to Coop" }, ...(chats.get(value.id) ?? []).map(({ id, type, at, value }) => {
           const speaker = type === "delegate-result" || value.type === "handoff" ? "coop" : actor
           const review = type === "delegate-result" && (needsDelegationReview(value.action) || value.action.delegation.review)
           return { id, at, actor: speaker, author: actorNames[speaker], ...(type === "delegate-result" && { label }),
@@ -655,9 +670,9 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
             threadId: value.type === "thread" ? value.action.delegation.threadId : undefined }
         })]
         return [{ ...entry, title: value.title || "Agent task", run: value, at: chat.at(-1).at,
-          detail: label === "Working" ? "" : runOutcome(value), chat }]
+          detail: label === "Working" ? "" : runOutcome(value, state.chromePaired), chat }]
       }
-      if (type === "approval") return [{ ...entry, title: `Assigned to coop · ${value.title || "Agent task"}`, icon: ListTodo }]
+      if (type === "approval") return [{ ...entry, title: `Assigned to Coop · ${value.title || "Agent task"}`, icon: ListTodo }]
       if (type === "task-completed") return [{ ...entry, title: value.title || "Task completed", detail: value.outcomeLabel || item.title, icon: CheckCircle2 }]
       if (type === "outcome") return [{ ...entry, title: `${value.completedBy === "user" ? "Marked done by you" : actionStatuses[value.status]?.[0] || "Agent result"}${value.title ? ` · ${value.title}` : ""}`, icon: CheckCircle2 }]
       if (type === "resolution") return [{ ...entry, title: "Resolved at source", icon: CheckCircle2 }]
@@ -694,7 +709,7 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
           {hasAttachments && <MessageAttachments files={attachmentMessage.attachments} preview />}
           {hasAttachments && attachmentMessage.text && attachmentMessage.text !== detail && <span>{attachmentMessage.text}</span>}
           {taskActivity ? <>
-            {taskActivity.details.map((change, index) => <span key={index}>{change}</span>)}
+            {taskActivity.details.map((change, index) => <span key={index}>{activityLabel(change)}</span>)}
             {combined && <span>{inbox.name}</span>}
           </> : (detail || combined) && <span className={run ? "run-outcome" : undefined}>{[detail, combined && inbox.name].filter(Boolean).join(" · ")}</span>}</span>
           {time}</>
@@ -711,6 +726,7 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
 }
 
 function InboxPickerMark({ inbox, folder, filled = false, selected = false }) {
+  if (filled && inbox.id === allInboxesId) return <img className="inbox-picker-mark size-[1.65rem]" src="/coop.svg" alt="" />
   const color = folder?.color ?? inbox.color
   const Icon = folder ? (selected ? FolderOpen : FolderClosed) : Inbox
   if (!filled) return <Icon aria-hidden="true" className="inbox-picker-mark inbox-picker-glyph size-4 text-current"
@@ -881,26 +897,106 @@ function ItemActionsMenu({ item, folders, inboxes, onChange, onMove, onMarkUnrea
   </>
 }
 
-function SourcesSettings({ inbox, coverage, browserAccess, onSave }) {
+const playwrightExtensionId = "mmlmfjhmonkocbjadbfplnigmagldckm"
+const playwrightManageAddress = `chrome-extension://${playwrightExtensionId}/manage.html`
+
+function SourcesSettings({ inbox, coverage, browserAccess, chromePaired, onSave, onChromeConnection }) {
   const [draft, setDraft] = useState(coverage ?? {})
   const [chrome, setChrome] = useState(browserAccess ?? { profile: "", guidance: "" })
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [token, setToken] = useState("")
+  const [pairing, setPairing] = useState(false)
+  const [pairingIssue, setPairingIssue] = useState(null)
+  const [addressCopy, setAddressCopy] = useState(null)
+  const profileInput = useRef(null)
+  const tokenInput = useRef(null)
+  const tokenHelp = useId()
+  const profile = chrome.profile.trim()
+  const paired = chromePaired && profile === browserAccess?.profile
+  const secure = window.isSecureContext
+  const canPair = secure && !saving && !pairing
   function setSource(id, patch) {
     setSaved(false)
     setDraft((current) => ({ ...current, [id]: { enabled: false, advice: "", ...current[id], ...patch } }))
   }
   async function submit(event) {
     event.preventDefault()
+    if (pairing) return
     setSaving(true)
     try { await onSave(inbox.id, draft, chrome); setSaved(true) } catch {} finally { setSaving(false) }
+  }
+  async function copyManageAddress() {
+    try {
+      await navigator.clipboard.writeText(playwrightManageAddress)
+      setAddressCopy("copied")
+    } catch {
+      setAddressCopy("manual")
+    }
+  }
+  async function pair(value) {
+    if (!canPair) return
+    if (value !== null && !value.trim()) {
+      setPairingIssue({ field: "token", message: "Paste the value from the Token section in Playwright → Manage clients." })
+      tokenInput.current?.focus()
+      return
+    }
+    if (value !== null && !profile) {
+      setPairingIssue({ field: "profile", message: "Enter the Chrome profile where you installed Playwright." })
+      profileInput.current?.focus()
+      return
+    }
+    setPairingIssue(null)
+    setPairing(true)
+    try {
+      await onChromeConnection(inbox.id, profile, value)
+      setToken("")
+    } catch (error) {
+      setPairingIssue({ message: error.message })
+    } finally { setPairing(false) }
   }
   return <form className="field-form source-settings" onSubmit={submit}>
     <fieldset className="field-form">
       <legend className="font-medium">Chrome access</legend>
       <p className="agent-hint">Used by Chrome agents for reviews and investigations in {inbox.name}.</p>
-      <label>Chrome profile<Input value={chrome.profile} maxLength={120} disabled={saving}
-        onChange={(event) => { setSaved(false); setChrome({ ...chrome, profile: event.target.value }) }} /></label>
+      <div className="field-form border-y py-2">
+        <div className="collection-row">
+          <h3 className="font-medium">Playwright setup</h3>
+          <Button asChild size="xs" variant="outline">
+            <a href={`https://chromewebstore.google.com/detail/playwright-extension/${playwrightExtensionId}`} target="_blank" rel="noreferrer">
+              Install extension <ArrowUpRight aria-hidden="true" />
+            </a>
+          </Button>
+        </div>
+        <label>Chrome profile<Input ref={profileInput} value={chrome.profile} maxLength={120} disabled={saving || pairing}
+          aria-invalid={pairingIssue?.field === "profile"}
+          onChange={(event) => { setSaved(false); setPairingIssue(null); setChrome({ ...chrome, profile: event.target.value }) }} /></label>
+        {paired ? <div className="collection-row">
+          <span>Chrome paired for assigned tasks</span>
+          {secure && <Button type="button" size="sm" variant="outline" disabled={!canPair} onClick={() => void pair(null)}>Disconnect</Button>}
+        </div> : <>
+          <label>Playwright connection token<Input
+            ref={tokenInput} type="password" autoComplete="off" value={token} maxLength={1000} aria-describedby={tokenHelp}
+            disabled={!secure || pairing} aria-invalid={pairingIssue?.field === "token"}
+            onChange={(event) => { setPairingIssue(null); setToken(event.target.value) }}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter") return
+              event.preventDefault()
+              void pair(token)
+            }} /></label>
+          <p id={tokenHelp} className="agent-hint">{secure
+            ? <>Open Playwright → Manage clients in that Chrome profile. Under Token, copy the value after <code className="break-all">PLAYWRIGHT_MCP_EXTENSION_TOKEN=</code>.</>
+            : "Open local Coop or its HTTPS Tailnet address to enter the token."}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" size="sm" disabled={!canPair} onClick={() => void pair(token)}>{pairing ? "Connecting…" : "Pair Chrome"}</Button>
+            <Button type="button" size="xs" variant="ghost" onClick={() => void copyManageAddress()}><Copy /> Copy Manage clients address</Button>
+          </div>
+          {addressCopy && <p className="agent-hint" role="status">
+            {addressCopy === "copied" ? "Address copied. Paste it into Chrome’s address bar." : <>Paste this address into Chrome’s address bar. <code className="break-all select-all">{playwrightManageAddress}</code></>}
+          </p>}
+        </>}
+        {pairingIssue && <p className="agent-error" role="alert">{pairingIssue.message}</p>}
+      </div>
       <label>Chrome guidance<Textarea value={chrome.guidance} rows={2} maxLength={4000} disabled={saving}
         onChange={(event) => { setSaved(false); setChrome({ ...chrome, guidance: event.target.value }) }} /></label>
     </fieldset>
@@ -918,7 +1014,7 @@ function SourcesSettings({ inbox, coverage, browserAccess, onSave }) {
       </li>)}
     </ul>
     {saved && <p className="agent-verified" role="status">Sources saved.</p>}
-    <DialogFooter><Button type="submit" disabled={saving}>Save sources</Button></DialogFooter>
+    <DialogFooter><Button type="submit" disabled={saving || pairing}>Save sources</Button></DialogFooter>
   </form>
 }
 
@@ -933,7 +1029,7 @@ function ReviewSettings({ settings, onSave }) {
   return <form className="field-form" onSubmit={submit}>
     <label className="review-schedule"><input type="checkbox" checked={scheduled} onChange={(event) => setScheduled(event.target.checked)} /> Scheduled reviews</label>
     <label>Frequency in minutes<Input type="number" required min="1" max="1440" value={minutes} disabled={!scheduled}
-      onChange={(event) => setMinutes(event.target.value)} /><small>How often coop requests a review for this inbox.</small></label>
+      onChange={(event) => setMinutes(event.target.value)} /><small>How often Coop requests a review for this inbox.</small></label>
     <label>Initial lookback in days<Input name="days" type="number" required min="1" max="365" defaultValue={settings.days} /></label>
     <DialogFooter><Button type="submit">Save settings</Button></DialogFooter>
   </form>
@@ -1070,15 +1166,30 @@ function InboxSettings({ inboxes, deletedInboxes, onCreateInbox, onUpdateInbox, 
   </section>
 }
 
-function SettingsDialog({ inbox, inboxOptions, inboxes, deletedInboxes, states, onSave, onSaveSources, onCreateInbox, onUpdateInbox, onSaveFolder, onDeleteInbox, onRestoreInbox, demo }) {
+function NotificationSettings({ enabled, permission, saving, error, enable, disable }) {
+  const unavailable = permission === "unavailable"
+  const blocked = permission === "denied"
+  return <section className="field-form" aria-label="Desktop notifications">
+    <p className="minor">Get notified about new items while Coop is open.</p>
+    {unavailable ? <p className="minor">Desktop notifications are unavailable in this browser.</p> : <div>
+      {enabled ? <Button type="button" variant="outline" size="sm" onClick={disable}>Turn off notifications</Button>
+        : <Button type="button" size="sm" disabled={blocked || saving} onClick={() => void enable()}>Enable notifications</Button>}
+    </div>}
+    {blocked && <p className="minor">Allow Coop notifications in macOS System Settings or Chrome’s site settings.</p>}
+    {error && <p className="agent-error" role="alert">{error}</p>}
+  </section>
+}
+
+function SettingsDialog({ inbox, inboxOptions, inboxes, deletedInboxes, states, tint, onTintChange, notifications, onSave, onSaveSources, onChromeConnection, onCreateInbox, onUpdateInbox, onSaveFolder, onDeleteInbox, onRestoreInbox, demo }) {
   const [open, setOpen] = useState(false)
   const [selectedInboxId, setSelectedInboxId] = useState(inbox.id)
   const [section, setSection] = useState("reviews")
   const [theme, setTheme] = useState(appearance)
+  const customTint = !tintPresets.some(([, color]) => color === tint.color)
   const inboxId = inboxOptions.some(([id]) => id === selectedInboxId) ? selectedInboxId : inbox.id
   const state = states.get(inboxId)
   const scopedInbox = inboxes.find(({ id }) => id === inboxId) ?? inbox
-  const inboxSection = section !== "inboxes" && section !== "appearance"
+  const inboxSection = !["inboxes", "appearance", "notifications"].includes(section)
   return <Dialog open={open} onOpenChange={(next) => {
     if (next) setSelectedInboxId(inbox.id)
     setOpen(next)
@@ -1087,7 +1198,7 @@ function SettingsDialog({ inbox, inboxOptions, inboxes, deletedInboxes, states, 
     <DialogContent className="settings-dialog">
       <DialogHeader>
         <DialogTitle>Settings</DialogTitle>
-        <DialogDescription className="sr-only">Manage inboxes, folders, reviews, agents, sources, and appearance.</DialogDescription>
+        <DialogDescription className="sr-only">Manage inboxes, folders, reviews, agents, sources, appearance, and notifications.</DialogDescription>
         <div className="settings-scope">
           {inboxSection ? <><span>Inbox</span>{inboxOptions.length > 1
             ? <Choice label="Settings inbox" value={inboxId} onChange={setSelectedInboxId} options={inboxOptions} />
@@ -1095,21 +1206,44 @@ function SettingsDialog({ inbox, inboxOptions, inboxes, deletedInboxes, states, 
         </div>
       </DialogHeader>
       <Tabs value={section} onValueChange={setSection}>
-        <TabsList aria-label="Settings sections" className="settings-tabs"><TabsTrigger value="reviews">Reviews</TabsTrigger><TabsTrigger value="agents">Agents</TabsTrigger><TabsTrigger value="sources">Sources</TabsTrigger><TabsTrigger value="inboxes">Inboxes</TabsTrigger><TabsTrigger value="appearance">Appearance</TabsTrigger></TabsList>
+        <TabsList aria-label="Settings sections" className="settings-tabs"><TabsTrigger value="reviews">Reviews</TabsTrigger><TabsTrigger value="agents">Agents</TabsTrigger><TabsTrigger value="sources">Sources</TabsTrigger><TabsTrigger value="inboxes">Inboxes</TabsTrigger><TabsTrigger value="appearance">Appearance</TabsTrigger><TabsTrigger value="notifications">Notifications</TabsTrigger></TabsList>
         <TabsContent value="reviews">
           <ReviewSettings key={inboxId} settings={state.settings} onSave={async (data) => { await onSave(inboxId, data); setOpen(false) }} />
         </TabsContent>
         <TabsContent value="agents"><AgentSettings key={inboxId} inbox={scopedInbox} request={api} demo={demo} /></TabsContent>
         <TabsContent value="sources"><SourcesSettings key={inboxId} inbox={scopedInbox}
-          coverage={state.sourceCoverage} browserAccess={state.browserAccess} onSave={onSaveSources} /></TabsContent>
+          coverage={state.sourceCoverage} browserAccess={state.browserAccess} chromePaired={state.chromePaired}
+          onSave={onSaveSources} onChromeConnection={onChromeConnection} /></TabsContent>
         <TabsContent value="inboxes">
           <InboxSettings inboxes={inboxes} deletedInboxes={deletedInboxes} onCreateInbox={onCreateInbox} onUpdateInbox={onUpdateInbox}
             onSaveFolder={onSaveFolder} onDeleteInbox={onDeleteInbox} onRestoreInbox={onRestoreInbox} />
         </TabsContent>
         <TabsContent value="appearance">
-          <div className="field-form"><label>Color scheme<Choice label="Color scheme" options={appearances} value={theme}
-            onChange={(value) => { setTheme(value); setAppearance(value) }} compact={false} /></label></div>
+          <div className="field-form">
+            <label>Color scheme<Choice label="Color scheme" options={appearances} value={theme}
+              onChange={(value) => { setTheme(value); setAppearance(value) }} compact={false} /></label>
+            <fieldset className="tint-setting">
+              <legend>Primary tint</legend>
+              <div className="tint-controls">
+                {tintPresets.map(([name, color]) => <button key={color} type="button" className="tint-swatch"
+                  aria-label={name} title={name} aria-pressed={tint.color === color}
+                  style={{ "--swatch-fill": color, "--swatch-ink": tintContrast(color).foreground }}
+                  onClick={() => onTintChange({ ...tint, color })}>
+                  {tint.color === color && <Check size={16} strokeWidth={2.5} aria-hidden />}
+                </button>)}
+                <label className="tint-swatch" title="Custom primary tint" data-selected={customTint}
+                  style={customTint ? { "--swatch-fill": tint.color, "--swatch-ink": tintContrast(tint.color).foreground } : undefined}>
+                  <Input type="color" aria-label="Custom primary tint" value={tint.color}
+                    onChange={(event) => onTintChange({ ...tint, color: event.target.value })} />
+                  {customTint ? <Check size={16} strokeWidth={2.5} aria-hidden /> : <Pipette size={15} aria-hidden />}
+                </label>
+              </div>
+            </fieldset>
+            <label className="tint-follow"><input type="checkbox" checked={tint.followInbox}
+              onChange={(event) => onTintChange({ ...tint, followInbox: event.target.checked })} />Use the active inbox or folder colour</label>
+          </div>
         </TabsContent>
+        <TabsContent value="notifications"><NotificationSettings {...notifications} /></TabsContent>
       </Tabs>
     </DialogContent>
   </Dialog>
@@ -1162,10 +1296,10 @@ function DisclosureTitle({ title, iconClass }) {
 }
 
 function TaskActivityText({ value, activity }) {
-  if (!activity) return <span>{value}</span>
+  if (!activity) return <span>{activityLabel(value)}</span>
   return <span className="task-activity-copy">
     <strong>{activity.title}</strong>
-    {activity.details.map((change, index) => <span key={index}>{change}</span>)}
+    {activity.details.map((change, index) => <span key={index}>{activityLabel(change)}</span>)}
   </span>
 }
 
@@ -1283,13 +1417,13 @@ function Recommendation({ itemId, entry, at, approve, completeManual, notify, ed
         <div className="context-bubble">{prior}</div>
       </details>}
       {entry.schedule && <p className="schedule-line"><CalendarClock size={14} />{scheduleLabel(entry.schedule)}</p>}
-      {!reply && dismissal && <p className="minor">Dismissed by {dismissal.actor}{dismissal.note ? ` · ${dismissal.note}` : ""}</p>}
+      {!reply && dismissal && <p className="minor">Dismissed by {actorName(dismissal.actor)}{dismissal.note ? ` · ${dismissal.note}` : ""}</p>}
     </div>
     {editable && <div className="section-actions">
       {reply && !upcoming && <Button size="sm" variant="outline" onClick={copy}><Copy /> Copy</Button>}
       {!upcoming && !human && <Button size="sm" disabled={submitting || (reply && !draft.trim())} onClick={() => void submit()}>
         {reply ? <><Send /> {entry.retryActionId ? "Queue send again" : "Queue send"}</>
-          : entry.schedule ? <><CalendarClock /> Accept schedule</> : <><Bot /> Assign to coop</>}
+          : entry.schedule ? <><CalendarClock /> Accept schedule</> : <><Bot /> Assign to Coop</>}
       </Button>}
       {!upcoming && <Button size="sm" variant="ghost" title={reply ? "Record that you sent this yourself" : undefined}
         disabled={submitting || (reply && !draft.trim())} onClick={() => void submit(true)}><UserRound /> {reply ? "Done" : "Mark done"}</Button>}
@@ -1313,16 +1447,17 @@ function ActionMetadata({ action, at, manual }) {
   const Icon = human ? PersonStanding : manual ? UserRound : ListTodo
   return <div className="action-card-meta assignment-meta">
     {identity && !manual && !human ? <ActorIcon actor={identity.actor} /> : <Icon aria-hidden="true" />}
-    {!manual && !human && <span>{identity?.label ?? "Assigned to coop"}</span>}
+    {!manual && !human && <span>{identity?.label ?? "Assigned to Coop"}</span>}
     {at && <time dateTime={at}>{dateLabel(at)}</time>}
-    <Status value={manual || action.completedBy === "user" ? manualStatus : human && isActiveAction(action) ? ["Needs human", "amber"] : actionStatuses[action.status]} />
+    <Status value={manual || action.completedBy === "user" ? manualStatus : human && isActiveAction(action) ? ["Needs human", "amber"] : actionStatus(action)} />
   </div>
 }
 
-function ActionControls({ action, cancel, completeQueued, onDismissTask }) {
+function ActionControls({ action, cancel, completeQueued, onAssignQueued, onDismissTask }) {
   const cancellable = ["approved", "ready", "scheduled"].includes(action.status)
   if (!cancellable && !(action.delegation && action.status === "needs-review")) return null
   return <div className="section-actions">
+    {onAssignQueued && <Button size="sm" onClick={() => void onAssignQueued(action.id).catch(() => {})}><Bot /> Assign to Coop</Button>}
     {cancellable && <Button size="sm" variant="outline" onClick={() => void cancel(action.id).catch(() => {})}>{action.schedule ? "Cancel follow-up" : "Cancel action"}</Button>}
     <Button size="sm" variant="ghost" title={action.kind === "reply" ? "Record that you sent this yourself" : undefined}
       onClick={() => void completeQueued(action.id).catch(() => {})}><UserRound />{action.kind === "reply" ? "Done" : "Mark done"}</Button>
@@ -1425,6 +1560,7 @@ function RunDialog({ action, trigger, children }) {
   const pinned = useRef(true)
   const { actor, label } = runIdentity(action.delegation)
   const { startedAt } = action.delegation
+  const assignedAt = action.delegation.assignedAt || action.date
   const working = action.status === "claimed" && !releaseStatus(action)
 
   useLayoutEffect(() => {
@@ -1459,7 +1595,7 @@ function RunDialog({ action, trigger, children }) {
         pinned.current = scrollHeight - clientHeight - scrollTop <= 1
       }}>
         <div ref={messages} className="run-dialog-messages">
-          <div className="timeline-activity"><span>Assigned to coop</span><time dateTime={action.date}>{dateLabel(action.date)}</time></div>
+          <div className="timeline-activity"><span>Assigned to Coop</span><time dateTime={assignedAt}>{dateLabel(assignedAt)}</time></div>
           {children}
           {working && (startedAt ? <WorkingTime since={startedAt} /> : <span className="context-progress" role="status"><LoaderCircle size={14} aria-hidden="true" /> Starting…</span>)}
         </div>
@@ -1473,7 +1609,7 @@ function CodexThreadLink({ threadId }) {
   return <a className="codex-thread-link" href={"codex://threads/" + encodeURIComponent(threadId)}>Open in Codex <ArrowUpRight size={13} /></a>
 }
 
-function ActionCard({ action, at, cancel, completeQueued, onDismissTask, manual = false }) {
+function ActionCard({ action, at, cancel, completeQueued, onAssignQueued, onDismissTask, manual = false }) {
   const heading = useId()
   const showBody = (!manual || action.assignedTo === "user") && !action.draftShown
   return <section className="action-card delegated-action" aria-labelledby={heading}>
@@ -1487,7 +1623,7 @@ function ActionCard({ action, at, cancel, completeQueued, onDismissTask, manual 
       {!manual && action.schedule && <p className="schedule-line"><CalendarClock size={14} />{scheduleLabel(action.schedule)}</p>}
       {action.status === "scheduled" && <p className="schedule-line">Next check {dateLabel(action.nextRunAt)}</p>}
     </div>
-    {!manual && <ActionControls action={action} cancel={cancel} completeQueued={completeQueued} onDismissTask={onDismissTask} />}
+    {!manual && <ActionControls action={action} cancel={cancel} completeQueued={completeQueued} onAssignQueued={onAssignQueued} onDismissTask={onDismissTask} />}
   </section>
 }
 
@@ -1508,7 +1644,7 @@ function useComposerSpace(ready = true) {
   return { paneRef, composerRef }
 }
 
-function PromptComposer({ label = "Message coop", placeholder = "Message thread", sending, onSubmit, inboxPicker, children }) {
+function PromptComposer({ label = "Message Coop", placeholder = "Message thread", sending, onSubmit, inboxPicker, children }) {
   const [body, setBody] = useState("")
   const [files, setFiles] = useState([])
   const [reading, setReading] = useState(false)
@@ -1585,7 +1721,7 @@ function updateDetailBar(scroll, top) {
   scroll.toggleAttribute("data-compact-header-visible", visible > 0)
 }
 
-function ConversationTimeline({ item, events, unreadEntries, header, pageScroll, onReply, outbox, sending, workingMessageId, guidance, approve, cancel, completeManual, completeQueued, updateItem, notify, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
+function ConversationTimeline({ item, events, unreadEntries, header, pageScroll, onReply, outbox, sending, workingMessageId, guidance, approve, cancel, completeManual, completeQueued, onAssignQueued, updateItem, notify, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
   const { paneRef, composerRef } = useComposerSpace()
   const layoutRef = useRef(null)
   const scrollRef = useRef(null)
@@ -1631,7 +1767,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
         assignment={value.assignment} inactive={value.inactive} dismissal={value.dismissal} originalBody={value.originalBody} cancel={cancel} completeQueued={completeQueued}
         onDismissDraft={onDismissDraft} onDismissTask={onDismissTask} updateItem={updateItem} upcoming={isUpcoming(entry)} />
       if (type === "source") return <div className="message" key={id}>
-        <div className="message-header"><SourceLink source={value.source} url={value.url} compact /><strong>{value.author}</strong>{labelAt && <time dateTime={labelAt}>{dateLabel(labelAt)}</time>}</div>
+        <div className="message-header"><SourceLink source={value.source} url={value.url} compact /><strong>{actorName(value.author)}</strong>{labelAt && <time dateTime={labelAt}>{dateLabel(labelAt)}</time>}</div>
         {value.body && <div className="source-quote"><MarkdownText>{value.body}</MarkdownText></div>}
       </div>
       if (type === "investigation") return <AgentMessage key={id} label="Investigation" at={labelAt}>
@@ -1653,7 +1789,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
         <TaskActivityText value={value} activity={entry.taskActivity} />{labelAt && <time dateTime={labelAt}>{dateLabel(labelAt)}</time>}
       </div>
       if (type === "task-dismissed") return <div className="timeline-activity" key={id}>
-        <CircleX size={14} aria-hidden="true" /><span>{value.title} · dismissed by {value.actor}</span>
+        <CircleX size={14} aria-hidden="true" /><span>{value.title} · dismissed by {actorName(value.actor)}</span>
         {labelAt && <time dateTime={labelAt}>{dateLabel(labelAt)}</time>}{value.note && <span>{value.note}</span>}
       </div>
       if (type === "delegation") {
@@ -1665,7 +1801,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
               <RunStateIcon action={value} />
               <span className="run-history-copy"><strong><DisclosureTitle title={title} iconClass="run-disclosure" /></strong>
                 <span id={descriptionId} className={runLabel(value) === "Working" ? "sr-only" : "run-outcome"}>
-                  {runOutcome(value)}
+                  {runOutcome(value, item.chromePaired)}
                 </span>
               </span>
             </button>)}
@@ -1690,7 +1826,8 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
           </div>
         </AgentMessage>
       }
-      if (type === "approval") return <ActionCard key={id} action={value} at={labelAt} cancel={cancel} completeQueued={completeQueued} onDismissTask={onDismissTask} />
+      if (type === "approval") return <ActionCard key={id} action={value} at={labelAt} cancel={cancel} completeQueued={completeQueued}
+        onAssignQueued={canDelegateQueuedTask(item, value) ? onAssignQueued : undefined} onDismissTask={onDismissTask} />
       if (type === "task-completed") return <TaskHistoryRow key={id} title={value.title || "Task completed"} decision={value.outcomeLabel} at={labelAt} status="Completed">
         {value.body && <div className="task-history-details"><MarkdownText>{value.body}</MarkdownText></div>}
       </TaskHistoryRow>
@@ -1764,7 +1901,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
     <ResizablePanelGroup id="coop-detail" orientation="horizontal" disabled={!split}
       defaultLayout={split ? defaultLayout : undefined} onLayoutChanged={split ? onLayoutChanged : undefined}>
       <ResizablePanel id="item-conversation">
-        <section ref={paneRef} className="detail-conversation composer-pane" aria-label="Conversation with coop">
+        <section ref={paneRef} className="detail-conversation composer-pane" aria-label="Conversation with Coop">
           <div ref={scrollRef} className="detail-scroll" onScroll={({ currentTarget }) => {
             if (!pageScroll) updateDetailBar(currentTarget, currentTarget.scrollTop)
           }}>
@@ -1792,7 +1929,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
   </div>
 }
 
-function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBack, updateItem, onMove, onMarkUnread, approve, cancel, completeManual, completeQueued, notify, onReply, outbox, sending, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
+function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBack, updateItem, onMove, onMarkUnread, approve, cancel, completeManual, completeQueued, onAssignQueued, notify, onReply, outbox, sending, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
   const sourceReference = useSourceReference(item.sourceReference)
   const actions = state.queue.filter((entry) => entry.itemId === item.id)
   const recommendations = action || item.closedAt ? [] : item.pending
@@ -1850,8 +1987,8 @@ function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBac
           </>}
         </div>
       </div>
-      {item.summary && (brief?.body === item.summary ? <section className="detail-reason" aria-label="Brief by coop">
-        <h3 className="detail-brief-label">Brief by coop</h3>
+      {item.summary && (brief?.body === item.summary ? <section className="detail-reason" aria-label="Brief by Coop">
+        <h3 className="detail-brief-label">Brief by Coop</h3>
         <MarkdownText>{item.summary}</MarkdownText>
       </section> : <p className="detail-reason">{item.summary}</p>)}
       {item.reason && <p className="detail-reason">{item.reason}</p>}
@@ -1861,6 +1998,7 @@ function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBac
     <ConversationTimeline item={item} events={events} unreadEntries={unreadEntries} header={header} pageScroll={pageScroll} onReply={onReply} outbox={outbox} sending={sending}
       workingMessageId={state.coordinatorWorkingOn === item.id ? state.coordinatorMessageId : null} guidance={state.guidance}
       approve={approve} cancel={cancel} completeManual={completeManual} completeQueued={completeQueued} updateItem={updateItem} notify={notify}
+      onAssignQueued={item.coordinatorReady && !state.agentsPaused ? onAssignQueued : undefined}
       onDismissDraft={onDismissDraft} onDismissTask={onDismissTask} onDismissReplyReview={onDismissReplyReview} onReviewRun={onReviewRun} onDeployment={onDeployment} onOpenItem={onOpenItem}
       onRunApproved={item.coordinatorReady && actions.some((entry) => entry.status === "approved" && !requiresHuman(entry)) ? onRunApproved : undefined} />
   </article>
@@ -1871,6 +2009,23 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   const compact = useSyncExternalStore(subscribeViewport, () => compactViewport.matches)
   const combined = inbox.id === allInboxes.id
   const [states, setStates] = useState(null)
+  const [unreadCount, setUnreadCount] = useState(null)
+  const notifications = useItemNotifications(api)
+  useEffect(() => {
+    if (!Number.isInteger(unreadCount) || typeof navigator.setAppBadge !== "function") return
+    const updateBadge = () => { void navigator.setAppBadge(unreadCount).catch(() => {}) }
+    updateBadge()
+    window.addEventListener("focus", updateBadge)
+    return () => window.removeEventListener("focus", updateBadge)
+  }, [unreadCount, notifications.permission])
+  const [tint, setTint] = useState(readTint)
+  const inboxFolders = states?.get(inbox.id)?.folders ?? inbox.folders
+  const scopeColor = inboxFolders?.find(({ id }) => id === selectedFolder)?.color ?? inbox.color
+  useLayoutEffect(() => applyTint(tint, scopeColor), [tint, scopeColor])
+  function changeTint(next) {
+    setTint(next)
+    saveTint(next)
+  }
   const { paneRef, composerRef } = useComposerSpace(Boolean(states))
   const viewInboxes = combined ? inboxes.filter(({ id }) => !states || states.has(id)) : [inbox]
   const pollVersion = useRef(0)
@@ -1879,12 +2034,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   const [unreadVisit, setUnreadVisit] = useState(null)
   const itemState = states?.get(openedItem?.inboxId)
   const routedItem = itemState?.items.find(({ id }) => id === openedItem.id)
-  const selectedPage = context?.page ?? (routedItem?.closedAt ? "Completed" : "Inbox")
-  const showQueue = viewInboxes.some(({ id }) => {
-    const state = states?.get(id)
-    return !state?.coordinatorReady || state.queue.some((action) => isActiveAction(action) && (!action.delegation || action.delegation.route === "queue")) || state.items.some(pendingContextReply)
-  })
-  const page = selectedPage === "Queue" && !showQueue ? "Inbox" : selectedPage
+  const page = context?.page ?? (routedItem?.closedAt ? "Completed" : "Inbox")
   const [archiveExpanded, setArchiveExpanded] = useState(false)
   const [upcomingExpanded, toggleUpcoming] = useUpcomingExpansion("inbox")
   const [previewSelection, setPreviewSelection] = useState(null)
@@ -1925,9 +2075,10 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
       if (reading || document.visibilityState !== "visible") return
       reading = true
       try {
-        const { read } = await api(`items/${encodeURIComponent(id)}/read`, { method: "POST", inbox: inboxId, body: { version } })
+        const { read, unreadCount } = await api(`items/${encodeURIComponent(id)}/read`, { method: "POST", inbox: inboxId, body: { version } })
         if (!read) return
         pollVersion.current++
+        setUnreadCount(unreadCount)
         setStates((current) => {
           const state = current?.get(inboxId)
           if (state?.unreadItems?.[id] !== version) return current
@@ -1951,7 +2102,10 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
       const version = ++pollVersion.current
       try {
         const entries = await Promise.all((combined ? inboxes : [inbox]).map(async ({ id }) => [id, await api("state", { inbox: id })]))
-        if (!cancelled && version === pollVersion.current) setStates(new Map(entries))
+        if (!cancelled && version === pollVersion.current) {
+          setStates(new Map(entries))
+          setUnreadCount(entries[0]?.[1].unreadCount)
+        }
       } catch (error) {
         if (!cancelled && version === pollVersion.current) setFeedback({ text: error.message, error: true })
       }
@@ -1979,6 +2133,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
       const updated = snapshots.flatMap((snapshot) => snapshot.status === "fulfilled" ? [snapshot.value] : [])
       const apply = () => {
         setStates((current) => new Map([...current, ...updated]))
+        if (updated.length) setUnreadCount(updated[0][1].unreadCount)
         if (saved.length) onSuccess?.(saved)
       }
       if (onSuccess && saved.length) await animateView("detail", apply)
@@ -2008,7 +2163,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
     })
   }
 
-  if (!states) return <main className="startup" role="status">{feedback?.text || "Loading coop…"}</main>
+  if (!states) return <main className="startup" role="status">{feedback?.text || "Loading Coop…"}</main>
 
   const items = viewInboxes.flatMap((owner) => {
     const state = states.get(owner.id)
@@ -2031,17 +2186,18 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   const scopedFolderIds = folder === allFolders ? null : folderSubtreeIds(folders, folder)
   const inFolder = (item) => scopedFolderIds === null || scopedFolderIds.has(item.folderId)
   const match = (item) => inFolder(item) && Object.entries(filters).every(([key, value]) => value === "all" || filterValues(item, key).includes(value))
-  const activeQueueRows = allQueueRows.filter(({ action }) => isActiveAction(action) && (!action.delegation || action.delegation.route === "queue"))
-  const queuedIds = new Set(activeQueueRows.filter(({ item }) => !item.coordinatorReady).map(({ item }) => item.key))
-  const inboxItems = sorted.filter((item) => item.upcomingAt || (!item.closedAt && (!queuedIds.has(item.key) || item.pending.length > 0)))
+  const activeQueueRows = allQueueRows.filter(({ action }) => isActiveAction(action) &&
+    (!action.delegation || action.delegation.route === "queue" || waitingForChrome(action)))
+  const inboxItems = sorted.filter((item) => item.upcomingAt || !item.closedAt)
   const approvalItems = inboxItems.filter((item) => item.actionable.some((entry) => !requiresHuman(entry)))
   const approvalCount = approvalItems.reduce((count, item) => count + item.actionable.filter((entry) => !requiresHuman(entry)).length, 0)
-  const inboxSections = new Map(["Escalated", "Action needed", "Working", "Upcoming", "Open items", ...processedDispositions].map((label) => [label, []]))
+  const inboxSections = new Map(["Working", "Waiting", "Escalated", "Action needed", "Upcoming", "Open items", ...processedDispositions].map((label) => [label, []]))
   for (const item of needsApproval ? approvalItems : inboxItems) {
     let section = item.disposition
-    if (item.upcomingAt && !needsApproval) section = "Upcoming"
+    if (!item.closedAt && item.working) section = "Working"
+    else if (!item.closedAt && item.waitingForWorker) section = "Waiting"
+    else if (item.upcomingAt && !needsApproval) section = "Upcoming"
     else if (item.disposition === "Must act" && filterRank(item) === 0) section = "Escalated"
-    else if (item.working) section = "Working"
     else if (item.actionable.length || item.reviewCount || item.deploymentPending || workLabel(item, states.get(item.inbox.id).queue)?.[0] === "Needs review") section = "Action needed"
     else if (item.disposition === "Must act" || hasItemActions(item, states.get(item.inbox.id).queue)) section = "Open items"
     inboxSections.get(section).push(item)
@@ -2097,7 +2253,6 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   const mutateSelected = (...args) => mutateInbox(selected.item.inbox.id, ...args)
   const firstProcessedGroup = displayGroups.find((group) => group.processed)
   const stageCounts = { Inbox: inboxItems.filter(inFolder).length, Queue: activeQueueRows.length + replyReviewRows.length, Completed: completed.filter(inFolder).length }
-  const visibleStages = showQueue ? stages : stages.filter(([stage]) => stage !== "Queue")
   const selectFilter = (key, value) => { setDepartures([]); setFilters((current) => ({ ...current, [key]: value })) }
   function selectScope(id, folderId) {
     onSelectInbox(id, folderId)
@@ -2152,7 +2307,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   function approveSelected(body) {
     const scheduled = body.kind === "follow-up"
     const delegated = selected.item.coordinatorReady && body.kind === "task" && !demo
-    return mutateSelected("queue", { method: "POST", body }, scheduled ? "Follow-up scheduled." : delegated ? "Assigned to coop." : "Approved and queued.",
+    return mutateSelected("queue", { method: "POST", body }, scheduled ? "Follow-up scheduled." : delegated ? "Assigned to Coop." : "Approved and queued.",
       !selected.item.coordinatorReady && selected.item.pending.length === 1 ? () => recordDeparture(scheduled ? "Scheduled" : "Queued") : undefined)
   }
   const inboxSending = (inboxId) => Boolean(states.get(inboxId)?.coordinatorBusy || outbox.some((entry) => !entry.failed && entry.inboxId === inboxId))
@@ -2194,8 +2349,8 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   }
   const empty = {
     Inbox: needsApproval ? ["Nothing needs approval.", "No proposals match this view."]
-      : ["You’re caught up.", items.length ? "No open items match this view." : "Message coop to add a task or request a review."],
-    Queue: ["Queue is empty.", "Approve a proposal or message coop to queue work."],
+      : ["You’re caught up.", items.length ? "No open items match this view." : "Message Coop to add a task or request a review."],
+    Queue: ["Queue is empty.", "Approve a proposal or message Coop to queue work."],
     Completed: ["Nothing completed yet.", "Resolved items appear here with their evidence and activity."],
     Activity: ["Select an activity to view its item.", ""],
   }[page]
@@ -2216,7 +2371,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
                   {page === "Inbox" && <Button variant="ghost" size="icon-sm" aria-label="Request review" title="Request review" onClick={requestScan} disabled={busy || !reviewRequests.length}><RefreshCw /></Button>}
                   {page === "Queue" && <Button size="sm" disabled={busy || states.get(viewInboxes[0].id).agentsPaused || !approvedRows.length} onClick={runQueue}><Play /> Run queue{approvedRows.length ? " · " + approvedRows.length : ""}</Button>}
                   <SettingsDialog inbox={viewInboxes.find(({ id }) => id === composeInbox) ?? viewInboxes[0]} inboxOptions={inboxOptions}
-                    inboxes={inboxesWithFolders} deletedInboxes={deletedInboxes} states={states} demo={demo}
+                    inboxes={inboxesWithFolders} deletedInboxes={deletedInboxes} states={states} tint={tint} onTintChange={changeTint} notifications={notifications} demo={demo}
                     onCreateInbox={onCreateInbox} onUpdateInbox={onUpdateInbox}
                     onDeleteInbox={onDeleteInbox} onRestoreInbox={onRestoreInbox}
                     onSaveFolder={async (inboxId, id, body) => {
@@ -2224,11 +2379,14 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
                       onFolderSaved(inboxId, saved)
                     }}
                     onSave={(inboxId, data) => mutateInbox(inboxId, "settings", { method: "PATCH", body: data }, "Settings saved.")}
-                    onSaveSources={(inboxId, sourceCoverage, browserAccess) => mutateInbox(inboxId, "settings/sources", { method: "PATCH", body: { sourceCoverage, browserAccess } })} />
+                    onSaveSources={(inboxId, sourceCoverage, browserAccess) => mutateInbox(inboxId, "settings/sources", { method: "PATCH", body: { sourceCoverage, browserAccess } })}
+                    onChromeConnection={(inboxId, profile, token) => mutateInbox(inboxId, "settings/chrome-connection",
+                      token == null ? { method: "DELETE" } : { method: "POST", body: { profile, token } },
+                      token == null ? "Chrome disconnected." : "Chrome paired.")} />
                 </div>
               </div>
-              <TabsList className="workflow-tabs" aria-label="Workflow" style={{ "--active-stage": visibleStages.findIndex(([stage]) => stage === page), "--workflow-count": visibleStages.length }}>
-                {visibleStages.map(([stage, Icon]) => <TabsTrigger key={stage} value={stage}>
+              <TabsList className="workflow-tabs" aria-label="Workflow" style={{ "--active-stage": stages.findIndex(([stage]) => stage === page), "--workflow-count": stages.length }}>
+                {stages.map(([stage, Icon]) => <TabsTrigger key={stage} value={stage}>
                   <Icon /><span>{stage === "Completed" ? "Done" : stage}</span>{stage !== "Activity" && <CountBadge count={stageCounts[stage]} />}
                 </TabsTrigger>)}
               </TabsList>
@@ -2292,7 +2450,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
                     <Button type="button" size="icon-xs" variant="ghost" aria-label="Dismiss chat preview"
                       onClick={dismissInboxChat}><X /></Button>
                   </div>}
-                  <PromptComposer label="Message coop about this inbox" placeholder="Message inbox" sending={!composeState || inboxSending(composeInbox)} onSubmit={sendInbox}
+                  <PromptComposer label="Message Coop about this inbox" placeholder="Message inbox" sending={!composeState || inboxSending(composeInbox)} onSubmit={sendInbox}
                     inboxPicker={combined && {
                       label: "Message inbox", value: composeInbox, onChange: onRememberInbox,
                       options: inboxes.map((entry) => [entry.id, <span className="inbox-name"><InboxPickerMark inbox={entry} /><span>{entry.name}</span></span>]),
@@ -2312,6 +2470,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
             onMarkUnread={() => mutateSelected("items/" + encodeURIComponent(selected.item.id) + "/unread", { method: "POST" }, "Marked unread.")}
             approve={approveSelected}
             completeManual={(body) => mutateSelected("queue/manual", { method: "POST", body }, "Action marked done.")}
+            onAssignQueued={(id) => mutateSelected("queue/" + encodeURIComponent(id) + "/assign", { method: "POST" }, "Coop is choosing a worker.")}
             completeQueued={(id) => mutateSelected("queue/" + id + "/manual", { method: "POST" }, "Action marked done.", selected.action?.id === id
               ? () => recordDeparture("Completed") : undefined)}
             onReply={replyToSelected} outbox={outbox.filter((entry) => entry.key === selected.item.key)}
@@ -2444,7 +2603,7 @@ function InboxApp() {
     }))
   }
 
-  if (!inboxes) return <main className="startup" role={error ? "alert" : "status"}>{error || "Loading coop…"}</main>
+  if (!inboxes) return <main className="startup" role={error ? "alert" : "status"}>{error || "Loading Coop…"}</main>
   if (invalid) return <main className="startup"><span>Inbox unavailable. <a href="/inboxes">Open inboxes</a></span></main>
   return <App key={inbox.id} inbox={inbox} inboxes={inboxes} deletedInboxes={deletedInboxes} openedItem={openedItem} context={context}
     lastInboxId={lastInboxId} onRememberInbox={rememberInbox}

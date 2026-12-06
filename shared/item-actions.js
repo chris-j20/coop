@@ -62,6 +62,12 @@ export function isCurrentAction(item, action) {
   return !pendingContextReply(item) && itemRecommendations(item).some((entry) => entry.id === actionRecommendationId(action) && entry.basis === action.basis)
 }
 
+export function canDelegateQueuedTask(item, action) {
+  return !item.closedAt && action?.kind === "task" && ["approved", "ready"].includes(action.status) &&
+    (!action.delegation || action.delegation.route === "queue") && !action.schedule && !isUpcomingTask(action) && !requiresHuman(action) &&
+    (!action.recommendationId || isCurrentAction(item, action))
+}
+
 export function itemDeadline(item, actionable) {
   return [item.overrides?.due ?? item.due, ...actionable.map((task) => task.dueAt)].filter(Boolean).sort()[0] || ""
 }

@@ -104,7 +104,7 @@ export function runCodexWork({ cwd, title, body, project, staging, output, signa
     function startTurn() {
       const handoff = staging ? `\n\n${staging.automatic ? "Tailnet is this project's test surface. If you change the app's frontend, prepare a tested release build at the end of this task. Skip packaging for read-only work." : "Prepare the frontend build for Coop’s Tailnet release worker."} Use npm run build -- --outDir ${JSON.stringify(staging.build)}. Run the tests before handing it back. If the sandbox blocks temporary test files, copy server, shared, and package.json into a test-source folder under ${JSON.stringify(staging.folder)}. Put TMPDIR and GIT_CEILING_DIRECTORIES in a separate test-tmp folder alongside test-source. The live backend stays running, so report if this change requires a backend rollout. If this is a working frontend build and the tests passed, write {"scope":"frontend","tests":"passed"} as JSON to ${JSON.stringify(staging.receipt)}. The deployment worker handles activation and live verification.` : ""
       const attachments = output ? `\n\nIf your work produces files for the user, copy only the final deliverables into ${JSON.stringify(output)}. Put the files directly in that folder. Include up to six files, 5 MB each and 16 MB total. Package supporting files together when useful. Coop attaches them privately to the result. Refer to them by name without local file links. Do not include credentials, private configuration, or unrelated files.` : ""
-      const input = [{ type: "text", text: `Task approved in coop: ${title}\n\n${body}${handoff}${attachments}\n\nEnd your final update with a single plain-text "Review needed:" line. In one or two sentences, say what the person should check and why, including any verification you couldn't perform.` }]
+      const input = [{ type: "text", text: `Task approved in Coop: ${title}\n\n${body}${handoff}${attachments}\n\nEnd your final update with a single plain-text "Review needed:" line. In one or two sentences, say what the person should check and why, including any verification you couldn't perform.` }]
       send(4, "turn/start", { threadId, cwd, input, sandboxPolicy: {
         type: "workspaceWrite", writableRoots: [], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true,
       } })
@@ -139,7 +139,7 @@ export function runCodexWork({ cwd, title, body, project, staging, output, signa
           clearTimeout(startupTimer)
           onTurn(turnId)
         } else if (method && id != null) {
-          child.stdin.write(JSON.stringify({ id, error: { code: -32601, message: "Interactive requests are unavailable in coop." } }) + "\n")
+          child.stdin.write(JSON.stringify({ id, error: { code: -32601, message: "Interactive requests are unavailable in Coop." } }) + "\n")
         } else if (params?.threadId === threadId && method === "item/completed") {
           const item = params.item
           if (item.type === "agentMessage" && item.text) onActivity("message", item.text, item.id)
@@ -175,14 +175,14 @@ export async function verifyAgent(provider) {
   try {
     if (provider === "chatgpt") {
       const result = await codexRequest("account/read", { refreshToken: true })
-      if (result.error) return "Codex could not verify its ChatGPT sign-in. Try again on the computer running coop."
-      return result.result?.account?.type === "chatgpt" ? null : "Sign in with ChatGPT using `codex login` on the computer running coop."
+      if (result.error) return "Codex could not verify its ChatGPT sign-in. Try again on the computer running Coop."
+      return result.result?.account?.type === "chatgpt" ? null : "Sign in with ChatGPT using `codex login` on the computer running Coop."
     }
     const auth = await claudeAuth()
-    return auth.loggedIn === true ? null : "Sign in using `claude auth login` on the computer running coop."
+    return auth.loggedIn === true ? null : "Sign in using `claude auth login` on the computer running Coop."
   } catch (error) {
     const name = provider === "chatgpt" ? "Codex" : "Claude Code"
-    return error.code === "ENOENT" ? `Install ${name} on the computer running coop, then verify again.` : `${name} did not return a sign-in status. Check it on the computer running coop.`
+    return error.code === "ENOENT" ? `Install ${name} on the computer running Coop, then verify again.` : `${name} did not return a sign-in status. Check it on the computer running Coop.`
   }
 }
 
@@ -209,10 +209,11 @@ export async function hasAgentSession(provider, sessionId) {
   return false
 }
 
-export async function runAgentTurn({ provider, sessionId }, prompt, schema, signal, attachments = []) {
+export async function runAgentTurn({ provider, sessionId }, prompt, schema, signal, attachments = [], chrome) {
   const cwd = await mkdtemp(join(tmpdir(), "coop-coordinator-"))
   try {
-    const options = { cwd, signal, timeout: 85_000, maxBuffer: 2 * 1024 * 1024 }
+    const options = { cwd, signal, timeout: chrome ? 12 * 60_000 : 85_000, maxBuffer: (chrome ? 8 : 2) * 1024 * 1024,
+      ...(chrome && { env: { ...process.env, ...chrome.env } }) }
     let args
     let outputFile
     const images = []
@@ -238,9 +239,9 @@ export async function runAgentTurn({ provider, sessionId }, prompt, schema, sign
       const schemaFile = join(cwd, "schema.json")
       outputFile = join(cwd, "response.json")
       await writeFile(schemaFile, JSON.stringify(schema), { mode: 0o600 })
-      args = ["-a", "never", "-C", cwd, "-c", 'web_search="disabled"', "-c", "mcp_servers={}",
+      args = ["-a", "never", "-C", cwd, "-c", 'web_search="disabled"', "-c", chrome?.settings ?? "mcp_servers={}",
         "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins", "exec", "--sandbox", "read-only",
-        ...(sessionId ? ["resume"] : []), "--ignore-user-config", "--skip-git-repo-check", "--json", "--output-schema", schemaFile,
+        ...(sessionId ? ["resume"] : []), ...(chrome ? ["--ephemeral"] : []), "--ignore-user-config", "--skip-git-repo-check", "--json", "--output-schema", schemaFile,
         "--output-last-message", outputFile, ...images, ...(sessionId ? [sessionId] : []), "-"]
     } else {
       args = ["--print", "--output-format", "json", "--json-schema", JSON.stringify(schema), "--setting-sources", "",
@@ -260,6 +261,8 @@ export async function runAgentTurn({ provider, sessionId }, prompt, schema, sign
     return {
       sessionId: events.find((entry) => entry.type === "thread.started")?.thread_id,
       response: JSON.parse(await readFile(outputFile, "utf8")),
+      ...(chrome && { usedChrome: events.some(({ type, item }) => type === "item.completed" &&
+        item?.type === "mcp_tool_call" && item.server === "coop_chrome" && item.status === "completed" && item.tool === "browser_snapshot") }),
     }
   } finally { await rm(cwd, { recursive: true, force: true }) }
 }
