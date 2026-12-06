@@ -3,7 +3,7 @@ import test from "node:test"
 import { randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { chromeAgentOptions, findChromeProfile, openChromeConnections } from "./chrome-worker.js"
+import { chromeAgentOptions, chromePairing, findChromeProfile, openChromeConnections } from "./chrome-worker.js"
 
 test("an inbox without a saved profile or connection stays unpaired", () => {
   const connections = openChromeConnections(join(tmpdir(), randomUUID() + ".json"))
@@ -23,6 +23,12 @@ test("Chrome pairing resolves only an explicitly selected profile", () => {
   assert.equal(findChromeProfile("Work", metadata), undefined)
   assert.equal(findChromeProfile("Other", metadata), undefined)
   assert.equal(findChromeProfile("", metadata), undefined)
+})
+
+test("an explicit Chrome profile directory does not need the profile registry", () => {
+  assert.deepEqual(chromePairing("Profile 987654", "private-fixture-token"), {
+    profile: "Profile 987654", directory: "Profile 987654", token: "private-fixture-token",
+  })
 })
 
 test("Chrome worker keeps pairing credentials out of its arguments and exposes scoped tools", () => {

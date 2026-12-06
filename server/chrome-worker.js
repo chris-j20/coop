@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { createRequire } from "node:module"
@@ -16,6 +17,7 @@ const reportSchema = {
 }
 const profileDirectory = /^(Default|Profile [0-9]+)$/
 const tokenVariable = "PLAYWRIGHT_MCP_EXTENSION_TOKEN"
+const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 function chromeHome() {
   if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "Google", "Chrome")
@@ -35,8 +37,17 @@ export function findChromeProfile(profile, metadata) {
 
 export function chromePairing(profile, rawToken) {
   const token = text(rawToken, 1000, "Playwright connection token")
-  const directory = findChromeProfile(profile, readJson(join(chromeHome(), "Local State"), {}))
-  requireValue(directory, "Select a Chrome profile that exists on the Mac running Coop. Use the profile directory if names match.")
+  if (profileDirectory.test(profile)) return { profile, directory: profile, token }
+
+  let metadata
+  try {
+    metadata = readJson(join(chromeHome(), "Local State"), {})
+  } catch (error) {
+    if (error.code !== "EPERM" && error.code !== "EACCES") throw error
+    requireValue(false, "Enter the Chrome profile directory shown in chrome://version, such as Default or Profile 2.")
+  }
+  const directory = findChromeProfile(profile, metadata)
+  requireValue(directory, "Enter the name or directory of a Chrome profile on this computer. Use the directory when names match.")
   return { profile, directory, token }
 }
 
@@ -61,8 +72,11 @@ export function openChromeConnections(file) {
 
 function chromeToolArgs(directory) {
   const cli = join(dirname(require.resolve("@playwright/mcp/package.json")), "cli.js")
-  return [cli, "--extension", "--browser", "chrome", "--profile-dir-name", directory, "--background", "--session-name", "Coop",
+  const args = [cli, "--extension", "--browser", "chrome", "--profile-dir-name", directory, "--background", "--session-name", "Coop",
     "--image-responses", "omit", "--codegen", "none", "--redact-url-params", "access_token,code,token"]
+  // macOS can deny a LaunchAgent access to Chrome profile files. Chrome can open its own profile.
+  if (process.platform === "darwin" && existsSync(macChrome)) args.push("--executable-path", macChrome)
+  return args
 }
 
 export function chromeAgentOptions({ directory, token }) {
