@@ -1,5 +1,7 @@
 # Coop
 
+<img src="public/coop.svg" width="64" height="64" alt="">
+
 Coop brings messages, commitments, and tasks into one local inbox. Use Codex or Claude to review sources, draft replies, and hand off approved work. Each item keeps the original request, evidence, and run history together so you can see what happened and what still needs attention.
 
 Give each inbox its own sources and review schedule, and pair Chrome for read-only investigations in signed-in apps. Review the results in the item, including private file downloads and images you can open in Coop’s gallery.
@@ -221,3 +223,14 @@ The normal dataset defaults to `~/.local/share/coop/data`. Set `COOP_DATA_DIR` t
 The web server binds to loopback. `COOP_PORT` changes the port. Set `COOP_URL` for a CLI using a non-default port. For private access through Tailscale Serve, set `COOP_ALLOWED_HOSTS` to the HTTPS hostname and port, and set `COOP_TAILSCALE_USER` to the authorized Tailscale login. Serve forwards this identity to coop on loopback. `COOP_ACCESS_TOKEN` enables optional Basic Auth with username `coop`. Source credentials remain in the agents' own integrations.
 
 Use `npm test` for the digest and storage checks.
+
+## Cosuite
+
+<img src="docs/cosuite.svg" width="48" height="48" alt="Cosuite icon">
+
+Cosuite is a collection of local tools for working with AI agents.
+
+| App | What it does |
+| --- | --- |
+| <img src="https://raw.githubusercontent.com/chris-j20/coside/main/src/favicon.svg" width="20" height="20" alt=""> [Coside](https://github.com/chris-j20/coside) | Find and resume AI chats, read transcripts side by side, and see activity in a calendar. |
+| <img src="https://raw.githubusercontent.com/chris-j20/coskill/main/public/coskill.svg" width="20" height="20" alt=""> [Coskill](https://github.com/chris-j20/coskill) | Find, search, and read local agent skills in a Markdown library. |
