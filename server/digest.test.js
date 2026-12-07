@@ -504,7 +504,7 @@ test("the inbox coordinator moves all exact theme matches and reports the saved 
 
 test("review history retains a scheduled request and its result", () => {
   const scheduled = recordReview({}, "scheduled")
-  assert.equal(recordReview(scheduled, "requested"), scheduled)
+  assert.equal(recordReview(scheduled, "scheduled"), scheduled)
   const finished = recordReview(scheduled, "finished", "Review done.")
   assert.equal(finished.requestedAt, null)
   assert.deepEqual(finished.history.map(({ type }) => type), ["scheduled", "finished"])
@@ -849,6 +849,16 @@ function postThreadMessage(state, body, target = "", options) {
   return applyCoordinatorResult(recorded, item, item.replies.at(-1).id, [], { operation: "request_review", target }, options)
 }
 
+test("the Review source button keeps previously approved work when Chrome is unpaired", () => {
+  const url = "https://outlook.cloud.microsoft/mail/inbox/id/fixture-message"
+  const state = ingest(empty, [{ ...first, source: "outlook", url }])
+  const approved = { id: "approved", itemId: state.items[0].id, kind: "reply", status: "approved" }
+  const updated = postThreadMessage({ ...state, queue: [approved] }, "Review source.", "", { chromeStatus: "unpaired", keepApprovedActions: true })
+  assert.equal(updated.queue[0], approved)
+  assert.equal(updated.queue[1].delegation.threadReview.url, url)
+  assert.match(updated.items[0].replies.at(-1).agentReply, /Pair/)
+})
+
 test("a Message thread review goes straight to Chrome with the original URL and source advice", () => {
   const url = "https://outlook.office.com/mail/inbox/id/fixture-message"
   const initial = ingest(empty, [{ ...first, source: "outlook", url }])
@@ -878,12 +888,83 @@ test("a Message thread review goes straight to Chrome with the original URL and 
   assert.equal(finished.items[0].closedAt, null)
   const timeline = conversationEntries(finished.items[0], finished.queue, [])
   const investigation = timeline.find(({ type }) => type === "investigation")
-  assert.deepEqual(investigation.value, [{ text: result, url, source: "outlook", fromRun: true }])
+  assert.deepEqual(investigation.value, [{ text: result, url, source: "outlook", fromRun: true, recordedAt: finished.queue[0].finishedAt }])
   assert.equal(investigation.at, finished.queue[0].finishedAt)
   assert.equal(timeline.find(({ type }) => type === "delegate-result").value.action.result, report.result)
   const blocked = finishBrowserTask(claim.state, report, Date.now(), true)
   assert.equal(blocked.queue[0].status, "needs-review")
   assert.equal(blocked.items, claim.state.items)
+})
+
+test("a review source override survives sync and preserves the original Slack evidence", () => {
+  const slack = "https://work.slack.com/archives/C123/p123456"
+  const linear = "https://linear.app/workspace/issue/TST-211/kiosk-review"
+  const explicit = "https://linear.app/workspace/issue/TST-212/another-review"
+  const source = { ...first, id: "slack:thread1", source: "slack", url: slack }
+  const initial = ingest(empty, [source])
+  const [item] = initial.items
+  assert.throws(() => patchItem(item, { reviewSourceUrl: "https://linear.app/" }), /direct link/)
+  assert.throws(() => patchItem(item, { reviewSourceUrl: "https://example.org/review" }), /reviewable source/)
+  const configured = patchItem(item, { reviewSourceUrl: linear })
+  const state = ingest({ ...initial, items: [configured] }, [source])
+
+  assert.equal(state.items[0].url, slack)
+  assert.equal(state.items[0].source, "slack")
+  assert.deepEqual(state.items[0].messages, item.messages)
+  assert.deepEqual(postThreadMessage(state, "Review source.").queue[0].delegation.threadReview, { url: linear, source: "linear" })
+  assert.equal(postThreadMessage(state, "Review Slack.", "slack").queue[0].delegation.threadReview.url, slack)
+  assert.equal(postThreadMessage(state, "Review "+explicit).queue[0].delegation.threadReview.url, explicit)
+  const reset = { ...state, items: [patchItem(state.items[0], { reviewSourceUrl: null })] }
+  assert.equal(postThreadMessage(reset, "Review source.").queue[0].delegation.threadReview.url, slack)
+})
+
+test("a Slack notification from Linear selects the linked issue and preserves Slack evidence", () => {
+  const slack = "https://work.slack.com/archives/C123/p123456"
+  const linear = "https://linear.app/workspace/issue/TST-211/kiosk-review"
+  const other = "https://linear.app/workspace/issue/TST-212/another-review"
+  const notification = { id: "slack:app-note", source: "slack", url: slack, date: "2026-12-07T00:00:00.000Z",
+    author: "Linear APP", body: "Assigned an issue to you.", linearAppNotification: true, linearIssueLinks: [linear + "#comment-abc"] }
+  const reference = { ...notification, id: "slack:person", author: "Linear", linearAppNotification: false,
+    body: "This also came up: " + other, linearIssueLinks: [other] }
+  const source = { id: "slack:case", source: "slack", url: slack, title: "Review the fixture issue", disposition: "FYI",
+    messages: [notification, reference] }
+  const initial = ingest(empty, [source])
+  const [item] = initial.items
+  assert.equal(item.source, "slack")
+  assert.equal(item.url, slack)
+  assert.equal(item.reviewSourceUrl, linear)
+  assert.equal(item.messages.find(({ id }) => id === notification.id).body, notification.body)
+  assert.equal(item.messages.find(({ id }) => id === reference.id).linearIssueLinks, undefined)
+  assert.deepEqual(postThreadMessage(initial, "Review source.").queue[0].delegation.threadReview, { url: linear, source: "linear" })
+  assert.equal(postThreadMessage(initial, "Check Slack.", "slack").queue[0].delegation.threadReview.url, slack)
+  const slackOnly = { ...initial, sourceCoverage: { slack: { enabled: true } } }
+  assert.equal(postThreadMessage(slackOnly, "Review source.").queue[0].delegation.threadReview.url, slack)
+
+  const refresh = ingest(initial, [{ ...source, messages: [{ ...notification, linearIssueLinks: [] }] }])
+  assert.equal(refresh.items[0].reviewSourceUrl, linear)
+  assert.deepEqual(refresh.items[0].messages, item.messages)
+  const configured = { ...refresh, items: [patchItem(refresh.items[0], { reviewSourceUrl: other })] }
+  assert.equal(postThreadMessage(configured, "Review source.").queue[0].delegation.threadReview.url, other)
+
+  const ambiguous = ingest(refresh, [{ ...source, messages: [{ ...notification, id: "slack:other-app-note", linearIssueLinks: [other] }] }])
+  assert.equal(ambiguous.items[0].reviewSourceUrl, undefined)
+  assert.equal(postThreadMessage(ambiguous, "Review source.").queue[0].delegation.threadReview.url, slack)
+})
+
+test("Slack sync uses direct issue URLs from Linear notifications and ignores human mentions and invalid destinations", () => {
+  const issue = "https://linear.app/workspace/issue/TST-211/kiosk-review"
+  const notification = { id: "notification", author: "Linear", linearAppNotification: true,
+    url: "https://work.slack.com/archives/C123/p123456", date: "2026-12-07T00:00:00.000Z" }
+  const source = { id: "slack:case", source: "slack", url: notification.url, title: "Fixture issue notice", disposition: "FYI" }
+  const read = (message) => ingest(empty, [{ ...source, messages: [{ ...notification, ...message }] }]).items[0]
+  const direct = read({ body: `Assigned <${issue}|TST-211> and <${issue}#comment-abc|a reply>` })
+  assert.equal(direct.reviewSourceUrl, issue)
+  assert.equal(read({ body: issue, linearAppNotification: false }).reviewSourceUrl, undefined)
+  assert.equal(read({ body: "Assigned TST-211.", linearIssueLinks: [
+    "https://unrelated.example/workspace/issue/TST-211/kiosk-review",
+    "https://linear.app/workspace/project/TST-211/kiosk-review",
+    "http://linear.app/workspace/issue/TST-211/kiosk-review",
+  ] }).reviewSourceUrl, undefined)
 })
 
 test("run evidence is deduplicated, requires a source link and survives a later source refresh", () => {
@@ -910,6 +991,25 @@ test("run evidence is deduplicated, requires a source link and survives a later 
     "The schedule changed.", "Thursday was confirmed.", "Server receipt is still unverified.",
   ])
   assert.equal(newer.items[0].closedAt, null)
+})
+
+test("new investigation findings keep their run time without moving older evidence", () => {
+  const url = "https://work.slack.com/archives/C123/p123456"
+  const initialAt = "2026-12-02T09:00:00.000Z"
+  const firstRunAt = "2026-12-03T09:00:00.000Z"
+  const secondRunAt = "2026-12-04T09:00:00.000Z"
+  const original = { source: "slack", text: "The request is open.", url }
+  const initial = ingest(empty, [{ ...first, findings: [original] }])
+  const legacy = { ...initial.items[0], findings: [original], findingsAt: initialAt }
+  const firstRun = addRunFindings(legacy, [original, { text: "Thursday was confirmed.", url }, { text: "The team has access.", url }], firstRunAt)
+  const secondRun = addRunFindings(firstRun, [{ text: "The team has access.", url }, { text: "The handoff is ready.", url }], secondRunAt)
+  const refreshed = ingest({ ...initial, items: [secondRun] }, [{ ...first, findings: [original, { source: "slack", text: "The team has access.", url }] }])
+  const investigations = conversationEntries(refreshed.items[0], [], []).filter(({ type }) => type === "investigation")
+  assert.deepEqual(investigations.map(({ at, value }) => [at, value.map(({ text }) => text)]), [
+    [initialAt, ["The request is open."]],
+    [firstRunAt, ["The team has access.", "Thursday was confirmed."]],
+    [secondRunAt, ["The handoff is ready."]],
+  ])
 })
 
 test("Coop asks for the original link, then uses the pasted link and preserves the original request", () => {

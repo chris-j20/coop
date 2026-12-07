@@ -87,7 +87,7 @@ export function applyInboxResult(state, messageId, response, before, { composed 
     const source = text(response.target, 50, "Review source", true)
     requireValue(!source || (reviewSources.includes(source) && (!next.sourceCoverage || next.sourceCoverage[source]?.enabled)), "Enable that source in Settings before requesting a review.")
     const scans = recordReview(next.scans, "requested", source || undefined)
-    next = { ...next, scans: scans !== next.scans ? { ...scans, requestedSource: source || null } : scans }
+    next = { ...next, scans: !next.scans.requestedAt ? { ...scans, requestedSource: source || null } : scans }
   } else if (response.operation === "move_items_by_theme") {
     const theme = text(response.target, 100, "Theme")
     const folderId = folderIdFor(state, response.folderId || null)

@@ -1,7 +1,7 @@
 const sources = [
   ["firebase", "Firebase", ["firebase.google.com"]],
   ["gmail", "Gmail", ["mail.google.com"]],
-  ["outlook", "Outlook", ["outlook.office.com", "outlook.office365.com", "outlook.live.com"]],
+  ["outlook", "Outlook", ["outlook.cloud.microsoft", "outlook.office.com", "outlook.office365.com", "outlook.live.com"]],
   ["slack", "Slack", ["slack.com"]],
   ["linear", "Linear", ["linear.app"]],
   ["figma", "Figma", ["figma.com"]],
@@ -27,6 +27,7 @@ export function sourceForUrl(url) {
   const host = url.hostname
   const [source, name] = sources.find(([, , domains]) => domains.some((domain) => host === domain || host.endsWith("." + domain))) ??
     ["website", host.replace(/^www\./, "")]
+  if (source === "outlook" && /^\/calendar(?:\/|$)/i.test(url.pathname)) return { source: "calendar", name: "Calendar", url: url.href }
   return { source, name, url: url.href }
 }
 

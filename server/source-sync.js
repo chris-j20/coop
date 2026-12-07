@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { ingest, recordReview, requireValue, reviewSources, text } from "./digest.js"
 import { pendingContextReply } from "../shared/item-actions.js"
+import { reviewWaitingForWindow } from "../shared/review-schedule.js"
 
 const claimDuration = 20 * 60_000
 const day = 86_400_000
@@ -54,10 +55,22 @@ export function expireSourceClaim(state, at = Date.now(), paused = false) {
   return saveEvent(next, claim.source, new Date(at).toISOString(), "failed", summary, { error: summary })
 }
 
-export function claimSource(state, at = Date.now()) {
-  if (state.sourceReview?.claim) return null
+export function retryFailedSources(state, target) {
   const request = state.scans.requestedAt
-  const source = requestedSources(state).find((id) => state.sourceReview?.sources?.[id]?.request !== request)
+  const previous = state.sourceReview
+  if (!request || previous?.claim) return state
+  const failed = Object.entries(previous?.sources ?? {}).filter(([source, entry]) =>
+    (!target || source === target) && entry.request === request && entry.error)
+  if (!failed.length) return state
+  const sources = { ...previous.sources }
+  for (const [source, entry] of failed) sources[source] = { ...entry, request: null }
+  return { ...state, sourceReview: { ...previous, sources } }
+}
+
+export function claimSource(state, at = Date.now(), target) {
+  if (state.sourceReview?.claim || (!target && reviewWaitingForWindow(state, at))) return null
+  const request = state.scans.requestedAt
+  const source = requestedSources(state).find((id) => (!target || id === target) && state.sourceReview?.sources?.[id]?.request !== request)
   if (!source) return null
   const progress = state.sourceReview?.sources?.[source]
   const startedAt = new Date(at).toISOString()
@@ -106,6 +119,7 @@ export function finishSource(state, input, at = Date.now()) {
     next.scans = recordReview(next.scans, errors ? "failed" : "finished", errors
       ? `${errors} of ${results.length} sources could not be reviewed. See source activity for details.`
       : `Reviewed ${results.length} ${results.length === 1 ? "source" : "sources"}.`)
+    if (state.scans.requestedSource) next.scans.lastSuccess = state.scans.lastSuccess
   }
   return next
 }

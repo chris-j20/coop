@@ -431,7 +431,9 @@
 .attachment-media { display: inline-flex; align-items: center; gap: 0.35rem; max-width: min(12rem, 100%); min-height: 1.8rem; background: var(--muted); color: var(--foreground); border: 1px solid var(--input); border-radius: 0.55rem; overflow: hidden; font-size: 0.78rem; }
 .attachment-media > img { width: 3.4rem; height: 3.4rem; object-fit: cover; }
 .attachment-media > svg { width: 0.9rem; height: 0.9rem; flex: none; margin-inline-start: 0.45rem; }
-.attachment-media > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-inline-end: 0.45rem; }
+.attachment-filename { display: inline-flex; min-width: 0; white-space: nowrap; margin-inline-end: 0.45rem; }
+.attachment-stem { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.attachment-extension { flex: none; font-weight: var(--weight-medium); }
 .attachment-image-trigger { cursor: zoom-in; }
 .attachment-image-trigger:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .attachment-gallery {
@@ -494,10 +496,41 @@
 :is(button, a).activity-entry:hover, .activity-entry[aria-current="page"] { background: var(--secondary); }
 .activity-copy { display: grid; gap: 0.15rem; overflow-wrap: anywhere; }
 .activity-copy > span, .activity-entry time { color: var(--muted-foreground); font-size: 0.75rem; }
-.source-sync-status { margin: 0.55rem 0.25rem; padding: 0.35rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); }
-.source-sync-status li { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.4fr); align-items: center; gap: 0.45rem; padding: 0.3rem 0; font-size: 0.78rem; }
-.source-sync-inbox, .source-sync-time small { display: block; font-size: 0.72rem; color: var(--muted-foreground); }
-.source-sync-time { text-align: end; overflow-wrap: anywhere; }
+.source-sync-status { margin: 0.55rem 0.25rem; padding: 0.15rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); }
+.source-sync-status li + li { border-block-start: 1px solid var(--border); }
+.source-sync-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto) 0.875rem;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.2rem;
+  padding: 0.35rem 0.15rem;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.source-sync-row small { display: block; font-size: 0.72rem; color: var(--muted-foreground); }
+.source-sync-result { text-align: end; }
+.sync-failed { color: var(--destructive); font-weight: var(--weight-medium); }
+.dark .sync-failed { color: #ffa8b5; }
+.sync-failed small { font-weight: normal; }
+.sync-report > summary { cursor: pointer; list-style: none; border-radius: var(--radius); }
+.sync-report > summary::-webkit-details-marker { display: none; }
+.sync-report > summary:hover { background: var(--secondary); }
+.sync-report > summary:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.sync-disclosure { width: 0.875rem; height: 0.875rem; }
+.sync-report[open] :is(.sync-disclosure, .source-sync-row > .lucide-chevron-right) { rotate: 90deg; }
+.sync-report > p {
+  max-width: 70ch;
+  padding: 0.25rem 0.35rem 0.65rem;
+  color: var(--muted-foreground);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.activity-feed .sync-report[open] { border-bottom: 1px solid var(--border); }
+.activity-feed .sync-report[open] > summary { border-bottom-color: transparent; }
 .detail-back { display: none; }
 .detail-meta > span:has(svg) { display: inline-flex; align-items: center; gap: 0.25rem; }
 .task-history-summary { display: grid; gap: 0.125rem; }
@@ -552,8 +585,44 @@ summary.task-history-summary { cursor: pointer; }
 .field-form .tint-follow { display: flex; align-items: center; gap: 0.45rem; }
 .tint-follow input { accent-color: var(--primary); }
 .field-form small { color: var(--muted-foreground); font-weight: 450; }
+.review-schedule-setting { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 0.2rem 0.4rem; }
+.review-schedule-setting small { grid-column: 2; }
 .field-form .review-schedule { display: flex; align-items: center; gap: 0.4rem; }
-.review-schedule input { accent-color: var(--primary); }
+.review-schedule input, .review-schedule-setting input { accent-color: var(--primary); }
+.review-windows { min-width: 0; padding: 0 0 0.6rem; border-bottom: 1px solid var(--border); }
+.review-window-list { display: grid; margin-top: 0.45rem; }
+.review-window { display: grid; grid-template-columns: minmax(15rem, max-content) minmax(0, 1fr) 5.25rem 1.5rem; align-items: center; gap: 0.4rem; padding-block: 0.45rem; }
+.review-window + .review-window { border-top: 1px solid var(--border); }
+.review-window-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 0.25rem; }
+.review-window-days .review-schedule { flex-direction: column; gap: 0.16rem; font-size: 0.72rem; cursor: pointer; }
+.review-window-days input { flex: none; width: 0.75rem; height: 0.75rem; }
+.review-window-days label:has(input:disabled) { color: var(--muted-foreground); cursor: default; }
+.review-add-window { margin-top: 0.35rem; }
+.review-time { font-size: 0.75rem; font-variant-numeric: tabular-nums; color: var(--muted-foreground); text-align: end; white-space: nowrap; }
+@media (max-width: 36rem) {
+  .review-window { grid-template-columns: minmax(0, 1fr) 5.25rem 1.5rem; row-gap: 0.2rem; }
+  .review-window-days { grid-column: 1 / -1; }
+}
+.review-window-slider {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 1.75rem;
+  touch-action: none;
+  user-select: none;
+}
+.review-window-track { position: relative; width: 100%; height: 0.25rem; border-radius: 1rem; background: var(--border); }
+.review-window-range { position: absolute; height: 100%; border-radius: inherit; background: var(--primary); }
+.review-window-thumb {
+  display: block;
+  width: 1.05rem;
+  height: 1.05rem;
+  border: 1px solid var(--primary);
+  border-radius: 50%;
+  background: var(--background);
+  cursor: ew-resize;
+}
+.review-window-thumb:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .agent-settings { display: grid; gap: 0.85rem; font-size: 0.82rem; }
 .agent-hint { color: var(--muted-foreground); font-size: 0.78rem; }
 .agent-providers { display: grid; border-block: 1px solid var(--border); }

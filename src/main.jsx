@@ -2,8 +2,9 @@ import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, us
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import Markdown from "react-markdown"
+import { Slider } from "radix-ui"
 import { useDefaultLayout } from "react-resizable-panels"
-import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronLeft, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Download, Ellipsis, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, Link, ListFilter, ListTodo, LoaderCircle, PersonStanding, Pipette, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
+import { Activity, ArrowLeft, ArrowUp, ArrowUpRight, Bot, CalendarClock, Check, CheckCircle2, ChevronLeft, ChevronRight, Circle, CircleDot, CircleX, Cog, Copy, Download, Ellipsis, FileDiff, FileText, FolderClosed, FolderInput, FolderOpen, Inbox, Link, ListFilter, ListTodo, LoaderCircle, PersonStanding, Pipette, Play, Plus, RefreshCw, RotateCcw, Send, Sparkles, SquareCheck, Tags, UserRound, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -25,12 +26,14 @@ import { allInboxesId, inboxPath, itemPath, readRoute } from "../shared/routes.j
 import { useItemNotifications } from "./item-notifications.js"
 import { applyTint, readTint, saveTint, tintContrast, tintPresets } from "./primary-tint.js"
 import { taskSource } from "../shared/task-source.js"
+import { fullReviewDay, minutesPerDay, reviewDays, reviewStepMinutes } from "../shared/review-schedule.js"
 import "@fontsource-variable/geist"
 import "./index.css"
 
 const stages = [["Inbox", Inbox], ["Queue", Bot], ["Completed", SquareCheck], ["Activity", Activity]]
-const names = { gmail: "Gmail", outlook: "Outlook", slack: "Slack", linear: "Linear", figma: "Figma", notion: "Notion", calendar: "Calendar", firebase: "Firebase", x: "𝕏", agent: "Agent" }
+const names = { coop: "Coop", gmail: "Gmail", outlook: "Outlook", slack: "Slack", linear: "Linear", figma: "Figma", notion: "Notion", calendar: "Calendar", firebase: "Firebase", x: "𝕏", agent: "Agent" }
 const favicons = { gmail: "gmail.ico", outlook: "outlook.ico", slack: "slack.png", linear: "linear.ico", figma: "figma.png", notion: "notion.ico", calendar: "calendar.ico", firebase: "firebase.png" }
+const sourceImages = { coop: "/coop.svg", x: xLogo }
 const priorityLabels = { urgent: "Escalated", today: "Due today", normal: "Normal", low: "Low" }
 const actionStatuses = {
   approved: ["Approved", "indigo"], ready: ["Ready for agent", "indigo"], scheduled: ["Scheduled", "indigo"], claimed: ["In progress", "indigo"],
@@ -148,7 +151,7 @@ function useSourceReference(reference) {
 
 function SourceIcon({ source, image }) {
   const [broken, setBroken] = useState(null)
-  const favicon = image ?? (source === "x" ? xLogo : favicons[source] && "/source-icons/" + favicons[source])
+  const favicon = image ?? sourceImages[source] ?? (favicons[source] && "/source-icons/" + favicons[source])
   const Symbol = source === "agent" ? Sparkles : source === "website" ? Link : Circle
   return <span className={"source-icon source-" + source} aria-hidden="true">
     {favicon && favicon !== broken ? <img src={favicon} alt="" width={16} height={16} onError={() => setBroken(favicon)} /> : <Symbol size={15} />}
@@ -208,9 +211,19 @@ function visibleItem(item, state, inbox) {
   const itemActions = state.queue.filter((entry) => entry.itemId === item.id)
   if (item.source === "manual") {
     const tasks = [...itemActions, ...itemRecommendations(item)].filter((entry) => entry.kind === "task")
-    if (tasks.length) values.sourceReference = taskSource(item.openingRequest?.body, tasks.map(({ body }) => body).join("\n"), item.summary)
-    if (values.sourceReference) values.sourceIds.push(values.sourceReference.source)
+    if (tasks.length) {
+      values.sourceReference = taskSource(item.openingRequest?.body, tasks.map(({ body }) => body).join("\n"), item.summary)
+      if (!values.sourceReference && capturedBrief(item)) values.sourceReference = { source: "coop", name: names.coop }
+    }
   }
+  if (values.reviewSourceUrl) {
+    const reference = taskSource(values.reviewSourceUrl)
+    if (item.overrides?.reviewSourceUrl || (item.messages.some(({ linearAppNotification }) => linearAppNotification)
+      && (!state.sourceCoverage || state.sourceCoverage[reference?.source]?.enabled))) {
+      values.sourceReference = reference
+    }
+  }
+  if (values.sourceReference && !values.sourceIds.includes(values.sourceReference.source)) values.sourceIds.push(values.sourceReference.source)
   values.sourceUrl = item.url || [...item.messages].reverse().find((message) => message.source === item.source && message.url)?.url
   values.appointmentAt ??= item.messages.find((message) => message.source === "calendar" && Date.parse(message.date) > at)?.date
   values.pending = item.closedAt ? [] : pendingRecommendations(item, state.queue, at)
@@ -580,7 +593,16 @@ function MessageAttachments({ files, onRemove, preview = false }) {
         const { id, name, type, data } = file
         const url = attachmentUrl(file)
         const imageIndex = images.indexOf(file)
-        const content = attachmentImageTypes.includes(type) ? <img src={url} alt={name} loading="lazy" /> : <><FileText aria-hidden="true" /><span>{name}</span></>
+        const suffix = name.match(/\.[a-z0-9]{1,10}$/i)
+        const extension = suffix?.index ? suffix[0] : ""
+        const FileIcon = [".patch", ".diff"].includes(extension.toLowerCase()) ? FileDiff : FileText
+        const content = attachmentImageTypes.includes(type) ? <img src={url} alt={name} loading="lazy" /> : <>
+          <FileIcon aria-hidden="true" />
+          <span className="attachment-filename">
+            <span className="attachment-stem">{name.slice(0, name.length - extension.length)}</span>
+            {extension && <span className="attachment-extension">{extension}</span>}
+          </span>
+        </>
         return <span className="message-attachment" key={`${id ?? name}:${index}`}>
           {preview || onRemove || data ? <span title={name} className="attachment-media">{content}</span>
             : imageIndex >= 0 ? <button type="button" className="attachment-media attachment-image-trigger" title={name}
@@ -588,7 +610,7 @@ function MessageAttachments({ files, onRemove, preview = false }) {
                 trigger.current = event.currentTarget
                 setSelection({ index: imageIndex, open: true })
               }}>{content}</button>
-              : <a href={url} title={name} className="attachment-media" download={name}>{content}</a>}
+              : <a href={url} title={name} aria-label={name} className="attachment-media" download={name}>{content}</a>}
           {onRemove && <Button size="icon-xs" type="button" className="attachment-remove" title={`Remove ${name}`} aria-label={`Remove ${name}`}
             onClick={() => onRemove(index)}><X /></Button>}
         </span>
@@ -689,7 +711,8 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
     const reviews = reviewHistory(state.scans).map((entry, index) => ({ at: entry.at, id: `review:${index}`, icon: RefreshCw,
       title: { scheduled: "Scheduled review requested", requested: "Review requested", failed: "Review needs attention", finished: "Review completed" }[entry.type], detail: entry.summary }))
     const syncs = (state.sourceSync?.events ?? []).map(({ id, at, source, type, summary }) => ({ id, at, icon: RefreshCw,
-      title: `${names[source]} ${{ started: "sync started", finished: "sync completed", failed: "sync needs attention" }[type]}`, detail: summary }))
+      title: `${names[source]} ${{ started: "sync started", finished: "sync completed", failed: "sync failed" }[type]}`,
+      detail: summary, sourceReport: Boolean(summary) }))
     const composeChat = inboxChat(state.inboxMessages)
     const linked = state.inboxMessages?.findLast(({ itemId }) => itemId)
     const location = linked?.itemInboxId && { id: linked.itemId, inboxId: linked.itemInboxId, folderId: linked.itemFolderId, closed: linked.itemClosed }
@@ -747,35 +770,48 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
       {syncSources.map(({ id, inbox, lastSyncedAt, running, waiting, error }) => {
         const minutes = Math.max(0, Math.floor((clock - Date.parse(lastSyncedAt)) / 60_000))
         const elapsed = minutes >= 1440 ? `${Math.floor(minutes / 1440)}d ago` : minutes >= 60 ? `${Math.floor(minutes / 60)}h ago` : minutes ? `${minutes}m ago` : "just now"
-        const status = running ? "Reviewing in Chrome" : waiting ? "Waiting for the browser agent" : error
-        return <li key={`${inbox.id}:${id}`}>
-          <SourceIcon source={id} /><span><strong>{names[id]}</strong>{combined && <span className="source-sync-inbox">{inbox.name}</span>}</span>
-          <span className="source-sync-time">{lastSyncedAt ? <>Last synced <time dateTime={lastSyncedAt} title={dateLabel(lastSyncedAt)}>{elapsed}</time></> : "No sync yet"}
-            {status && <small>{status}</small>}
+        const lastSync = lastSyncedAt && <time dateTime={lastSyncedAt} title={dateLabel(lastSyncedAt)}>{elapsed}</time>
+        const failed = !running && !waiting && Boolean(error)
+        const status = running ? "Syncing in Chrome" : waiting ? "Queued" : failed ? "Sync failed"
+          : lastSync ? <>Synced {lastSync}</> : "No sync yet"
+        const row = <>
+          <SourceIcon source={id} />
+          <span><strong>{names[id]}</strong>{combined && <small>{inbox.name}</small>}</span>
+          <span className={failed ? "source-sync-result sync-failed" : "source-sync-result"}>
+            {status}
+            {(running || waiting || failed) && lastSync && <small>Last successful sync {lastSync}</small>}
           </span>
+        </>
+        return <li key={`${inbox.id}:${id}`}>
+          {failed ? <details className="sync-report">
+            <summary className="source-sync-row">{row}<ChevronRight size={14} aria-hidden="true" /></summary>
+            <p>{error}</p>
+          </details> : <div className="source-sync-row">{row}</div>}
         </li>
       })}
     </ul>}
     <ol aria-label="Recent activity" className="activity-feed">
-      {entries.slice(0, limit).map(({ id, at, title, detail, taskActivity, run, icon: Icon, inbox, itemId, location, chat }, index) => {
+      {entries.slice(0, limit).map(({ id, at, title, detail, sourceReport, taskActivity, run, icon: Icon, inbox, itemId, location, chat }, index) => {
         const key = itemId && itemKey(inbox.id, itemId)
         const viewItem = location ? () => onOpenItem(location) : key ? () => onSelect(inbox.id, itemId) : undefined
         const attachmentMessage = chat?.findLast(({ author }) => author === "You")
         const hasAttachments = Boolean(attachmentMessage?.attachments?.length)
         const time = <time dateTime={at}>{dateLabel(at)}</time>
-        const content = <>{run ? <RunStateIcon action={run} /> : <Icon size={16} aria-hidden="true" />}<span className="activity-copy"><strong>{run ? <DisclosureTitle title={title} iconClass="run-disclosure" /> : title}</strong>
+        const content = <>{run ? <RunStateIcon action={run} /> : <Icon size={16} aria-hidden="true" />}<span className="activity-copy"><strong>{run || sourceReport ? <DisclosureTitle title={title} iconClass={sourceReport ? "sync-disclosure" : "run-disclosure"} /> : title}</strong>
           {run && runLabel(run) === "Working" && <span className="sr-only">Working</span>}
           {hasAttachments && <MessageAttachments files={attachmentMessage.attachments} preview />}
           {hasAttachments && attachmentMessage.text && attachmentMessage.text !== detail && <span>{attachmentMessage.text}</span>}
           {taskActivity ? <>
             {taskActivity.details.map((change, index) => <span key={index}>{activityLabel(change)}</span>)}
             {combined && <span>{inbox.name}</span>}
-          </> : (detail || combined) && <span className={run ? "run-outcome" : undefined}>{[detail, combined && inbox.name].filter(Boolean).join(" · ")}</span>}</span>
+          </> : ((detail && !sourceReport) || combined) && <span className={run ? "run-outcome" : undefined}>{[!sourceReport && detail, combined && inbox.name].filter(Boolean).join(" · ")}</span>}</span>
           {time}</>
         return <React.Fragment key={`${inbox.id}:${id}`}>{index === firstUnread && <UnreadDivider as="li" />}
           <li>{chat ? <ChatDialog title={title} description={inbox.name} entries={chat} onViewItem={viewItem} run={run}>
           <button type="button" className="activity-entry">{content}</button>
-        </ChatDialog> : itemId ? <ItemLink inboxId={inbox.id} itemId={itemId} aria-current={selection === key ? "page" : undefined}
+        </ChatDialog> : sourceReport ? <details className="sync-report">
+          <summary className="activity-entry">{content}</summary><p>{detail}</p>
+        </details> : itemId ? <ItemLink inboxId={inbox.id} itemId={itemId} aria-current={selection === key ? "page" : undefined}
           className="activity-entry" onOpen={viewItem}>{content}</ItemLink> : <div className="activity-entry">{content}</div>}</li>
         </React.Fragment>
       })}
@@ -1085,18 +1121,86 @@ function SourcesSettings({ inbox, coverage, browserAccess, chromePaired, onSave,
   </form>
 }
 
+function reviewTime(minute) {
+  return String(Math.floor(minute / 60)).padStart(2, "0") + ":" + String(minute % 60).padStart(2, "0")
+}
+
+function reviewWindowRows(scheduleWindows) {
+  const ranges = new Map()
+  reviewDays.forEach((_, day) => {
+    const { enabled, start, end } = scheduleWindows?.[day] ?? fullReviewDay
+    if (!enabled) return
+    const key = `${start}:${end}`
+    if (!ranges.has(key)) ranges.set(key, { days: [], start, end })
+    ranges.get(key).days.push(day)
+  })
+  return ranges.size ? [...ranges.values()] : [{ days: [], start: 0, end: minutesPerDay }]
+}
+
 function ReviewSettings({ settings, onSave }) {
+  const scheduleId = useId()
+  const scheduleDescriptionId = scheduleId + "-description"
   const [scheduled, setScheduled] = useState(settings.scheduleEnabled ?? settings.minutes > 0)
   const [minutes, setMinutes] = useState(settings.minutes || 30)
+  const [windows, setWindows] = useState(() => reviewWindowRows(settings.scheduleWindows).map((window, id) => ({ ...window, id })))
+  const nextWindowId = useRef(windows.length)
+  const assignedDays = new Set(windows.flatMap(({ days }) => days))
+  const unassignedDays = reviewDays.map((_, day) => day).filter((day) => !assignedDays.has(day))
+  function updateWindow(id, changes) {
+    setWindows((previous) => previous.map((window) => window.id === id ? { ...window, ...changes } : window))
+  }
+  function addWindow() {
+    const id = nextWindowId.current++
+    setWindows((previous) => [...previous, { id, days: unassignedDays, start: 0, end: minutesPerDay }])
+  }
   async function submit(event) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
-    try { await onSave({ days: Number(data.get("days")), minutes: Number(minutes), scheduleEnabled: scheduled }) } catch {}
+    const scheduleWindows = reviewDays.map((_, day) => {
+      const window = windows.find(({ days }) => days.includes(day))
+      if (window) return { enabled: true, start: window.start, end: window.end }
+      return { ...(settings.scheduleWindows?.[day] ?? fullReviewDay), enabled: false }
+    })
+    try {
+      await onSave({ days: Number(data.get("days")), minutes: scheduled ? Number(minutes) : settings.minutes, scheduleEnabled: scheduled, scheduleWindows })
+    } catch {}
   }
   return <form className="field-form" onSubmit={submit}>
-    <label className="review-schedule"><input type="checkbox" checked={scheduled} onChange={(event) => setScheduled(event.target.checked)} /> Scheduled reviews</label>
-    <label>Frequency in minutes<Input type="number" required min="1" max="1440" value={minutes} disabled={!scheduled}
-      onChange={(event) => setMinutes(event.target.value)} /><small>How often Coop requests a review for this inbox.</small></label>
+    <div className="review-schedule-setting">
+      <input type="checkbox" id={scheduleId} aria-describedby={scheduleDescriptionId} checked={scheduled}
+        onChange={(event) => setScheduled(event.target.checked)} />
+      <label htmlFor={scheduleId}>Enable sync windows</label>
+      <small id={scheduleDescriptionId}>Choose the days and times when Coop can start automatic reviews for this inbox.</small>
+    </div>
+    {scheduled && <fieldset className="review-windows" aria-label="Weekly sync windows">
+      <small>Unchecked days have no scheduled hours. Times use this computer’s time zone.</small>
+      <div className="review-window-list">
+        {windows.map(({ id, days, start, end }, index) => <div key={id} className="review-window" role="group" aria-label={`Sync window ${index + 1}`}>
+          <div className="review-window-days">
+            {reviewDays.map((name, day) => <label className="review-schedule" title={name} key={name}>
+              <span>{name.slice(0, 3)}</span>
+              <input type="checkbox" aria-label={name} checked={days.includes(day)} disabled={assignedDays.has(day) && !days.includes(day)}
+                onChange={(event) => updateWindow(id, { days: event.target.checked ? [...days, day] : days.filter((selected) => selected !== day) })} />
+            </label>)}
+          </div>
+          <Slider.Root className="review-window-slider" min={0} max={minutesPerDay}
+            step={reviewStepMinutes} minStepsBetweenThumbs={1} preserveThumbOrder value={[start, end]}
+            onValueChange={([start, end]) => updateWindow(id, { start, end })}>
+            <Slider.Track className="review-window-track"><Slider.Range className="review-window-range" /></Slider.Track>
+            <Slider.Thumb className="review-window-thumb" aria-label="Start time" aria-valuetext={reviewTime(start)} />
+            <Slider.Thumb className="review-window-thumb" aria-label="End time" aria-valuetext={reviewTime(end)} />
+          </Slider.Root>
+          <span className="review-time">{reviewTime(start)}–{reviewTime(end)}</span>
+          {windows.length > 1 && <Button type="button" variant="ghost" size="icon-xs" aria-label={`Remove sync window ${index + 1}`}
+            onClick={() => setWindows((previous) => previous.filter((window) => window.id !== id))}><X /></Button>}
+        </div>)}
+      </div>
+      {unassignedDays.length > 0 && <Button className="review-add-window" type="button" variant="outline" size="sm" onClick={addWindow}>
+        <Plus /> Create rule
+      </Button>}
+    </fieldset>}
+    {scheduled && <label>Frequency in minutes<Input type="number" required min="1" max="1440" value={minutes}
+      onChange={(event) => setMinutes(event.target.value)} /><small>How often Coop requests a review for this inbox.</small></label>}
     <label>Initial lookback in days<Input name="days" type="number" required min="1" max="365" defaultValue={settings.days} /></label>
     <DialogFooter><Button type="submit">Save settings</Button></DialogFooter>
   </form>
@@ -1996,12 +2100,14 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
   </div>
 }
 
-function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBack, updateItem, onMove, onMarkUnread, approve, cancel, completeManual, completeQueued, onAssignQueued, notify, onReply, outbox, sending, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
+function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBack, updateItem, onReviewSource, busy, onMove, onMarkUnread, approve, cancel, completeManual, completeQueued, onAssignQueued, notify, onReply, outbox, sending, onDismissDraft, onDismissTask, onDismissReplyReview, onReviewRun, onDeployment, onRunApproved, onOpenItem }) {
   const sourceReference = useSourceReference(item.sourceReference)
   const actions = state.queue.filter((entry) => entry.itemId === item.id)
   const recommendations = action || item.closedAt ? [] : item.pending
   const events = conversationEntries(item, actions, recommendations)
-  const hasActions = hasItemActions(item, actions)
+  const sourceReview = actions.find((entry) => entry.delegation?.threadReview && isActiveAction(entry))
+  const hasSourceLink = sourceReference?.url || item.sourceUrl || item.messages.some(({ url }) => url)
+  const awaitingReplyReview = Boolean(pendingContextReply(item))
   const { folder } = item
   const brief = capturedBrief(item)
   const person = item.person || item.recipient || item.messages.findLast(({ source, author }) =>
@@ -2046,11 +2152,19 @@ function Detail({ item, state, action, unreadEntries, inboxes, pageScroll, onBac
         </span>}
         {item.appointmentAt && <span><CalendarClock size={13} /> Appointment {dateLabel(item.appointmentAt)}</span>}
         <div className="detail-controls">
+          {hasSourceLink && <Button type="button" variant="outline" size="sm"
+            disabled={!item.coordinatorReady || busy || sending || Boolean(sourceReview) || awaitingReplyReview}
+            title={!item.coordinatorReady ? "Connect the inbox orchestrator in Settings → Agents"
+              : awaitingReplyReview ? "Finish reviewing the pending reply first" : undefined}
+            onClick={() => void onReviewSource().catch(() => {})}>
+            <RefreshCw /> {sourceReview?.status === "claimed" ? "Reviewing source…" : sourceReview ? "Review queued" : "Review source"}
+          </Button>}
           {item.closedAt ? <Button variant="outline" size="sm" onClick={() => void updateItem({ done: false }).catch(() => {})}>
             <RotateCcw /> {item.closedBy === "dismissed" ? "Restore" : "Reopen"}
           </Button> : <>
             <Button variant="outline" size="sm" onClick={() => void updateItem({ dismiss: true }).catch(() => {})}><X /> Dismiss</Button>
-            {hasActions && <Button variant="outline" size="sm" onClick={() => void updateItem({ done: true }).catch(() => {})}><Check /> Mark done</Button>}
+            <Button type="button" variant="outline" size="sm" disabled={busy}
+              onClick={() => void updateItem({ done: true }).catch(() => {})}><Check /> Mark done</Button>
           </>}
         </div>
       </div>
@@ -2408,7 +2522,10 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
   }
   const sendInbox = (body, attachments, retry) => sendMessage({ body, attachments, retry, key: composeKey, inboxId: composeInbox, path: "inbox/replies", folderId: folder === allFolders ? null : folder })
   const filterOptions = (key, title) => [["all", title], ...[...new Set(items.flatMap((item) => filterValues(item, key)).filter(Boolean))].sort().map((value) => [value, key === "source" ? names[value] : value])]
-  const reviewRequests = viewInboxes.filter(({ id }) => !states.get(id).agentsPaused && !states.get(id).scans.requestedAt).map(({ id: inboxId }) => ({ inboxId, path: "scan/request", method: "POST" }))
+  const reviewRequests = viewInboxes.filter(({ id }) => {
+    const state = states.get(id)
+    return !state.agentsPaused && (!state.scans.requestedAt || state.reviewWaitingForWindow)
+  }).map(({ id: inboxId }) => ({ inboxId, path: "scan/request", method: "POST" }))
   const requestScan = () => void mutateMany(reviewRequests, demo ? "Demo review complete." : "Review requested. Agents can pick it up now.").catch(() => {})
   const runQueue = () => {
     const requests = [...new Set(approvedRows.map(({ item }) => item.inbox.id))].map((inboxId) => ({ inboxId, path: "queue/run", method: "POST" }))
@@ -2533,7 +2650,9 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
         <main className="detail-panel" aria-label="Item details">
           {selected ? <Detail key={selected.item.key} item={selected.item} state={selectedState} action={selected.action} unreadEntries={unreadEntries} pageScroll={pageScroll}
             inboxes={inboxesWithFolders} notify={notify} onOpenItem={onOpenItem} onBack={() => animateView("detail", () => closeItem({ back: true }))}
-            updateItem={updateSelected} onMove={moveSelected}
+            updateItem={updateSelected} onMove={moveSelected} busy={busy}
+            onReviewSource={() => mutateSelected("items/" + encodeURIComponent(selected.item.id) + "/review-source",
+              { method: "POST" }).then(({ reply }) => notify(reply))}
             onMarkUnread={() => mutateSelected("items/" + encodeURIComponent(selected.item.id) + "/unread", { method: "POST" }, "Marked unread.")}
             approve={approveSelected}
             completeManual={(body) => mutateSelected("queue/manual", { method: "POST", body }, "Action marked done.")}

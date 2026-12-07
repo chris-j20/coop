@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto"
 import { actionRecommendationId, hasItemActions, isCurrentAction, isUpcomingTask, itemDeadline, itemRecommendations, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
 import { proposalVersions, reviewHistory } from "../shared/conversation.js"
 import { followUpStillOpen, nextFollowUp } from "../shared/follow-ups.js"
-import { sourceForUrl } from "../shared/task-source.js"
+import { scheduledReviewPending } from "../shared/review-schedule.js"
+import { linksIn, sourceForUrl } from "../shared/task-source.js"
+import { publicWebsiteUrl } from "./source-identity.js"
 
 export const now = () => new Date().toISOString()
 export const dispositions = ["Must act", "Can contribute", "FYI", "Ignored"]
@@ -63,7 +65,10 @@ export function event(item, message, replyId) {
 export function recordReview(scans, type, summary) {
   const at = now()
   const history = [...reviewHistory(scans), { type, at, summary }]
-  if (type === "scheduled" || type === "requested") return scans.requestedAt ? scans : { ...scans, requestedAt: at, history }
+  if (type === "scheduled" || type === "requested") {
+    if (!scans.requestedAt) return { ...scans, requestedAt: at, history }
+    return type === "requested" && scheduledReviewPending(scans) ? { ...scans, history } : scans
+  }
   const success = type === "finished"
   return { ...scans, requestedAt: null, requestedSource: null, finishedAt: at, summary, success, history, ...(success && { lastSuccess: at }) }
 }
@@ -118,6 +123,30 @@ function recommendationDates({ availableAt, dueAt, taskLabel }, previous = {}) {
   return changes
 }
 
+function linearIssueLink(value) {
+  const url = publicWebsiteUrl(value)
+  if (url?.hostname !== "linear.app") return
+  const match = /^\/([a-z\d-]+)\/issue\/([a-z\d]+-\d+)(?:\/[^/]+)?\/?$/i.exec(url.pathname)
+  if (!match) return
+  url.search = ""
+  url.hash = ""
+  return { key: `${match[1]}/${match[2]}`.toLowerCase(), url: url.href }
+}
+
+function slackReviewSource(source, messages) {
+  if (source !== "slack") return
+  const issues = new Map()
+  for (const message of messages) {
+    if (message.source !== "slack" || !message.linearAppNotification) continue
+    const body = message.body.replace(/<(https:\/\/[^|>\s]+)\|[^>]*>/gi, "<$1>")
+    for (const value of [...linksIn(body), ...(message.linearIssueLinks ?? [])]) {
+      const issue = linearIssueLink(value)
+      if (issue) issues.set(issue.key, issue.url)
+    }
+  }
+  return issues.size === 1 ? issues.values().next().value : undefined
+}
+
 function validate(input) {
   requireValue(input && typeof input === "object", "An item must be an object.")
   const source = option(input.source, sources, "source")
@@ -127,10 +156,18 @@ function validate(input) {
   const recipient = text(input.recipient, 250, "Recipient", !draft)
   const messages = list(input.messages, 100, "Messages").map((message) => {
     requireValue(message && typeof message === "object", "A message must be an object.")
+    const messageSource = option(message.source || source, sources, "message source")
+    const author = text(message.author, 200, "Author")
+    const linearAppNotification = messageSource === "slack" && typeof message.linearAppNotification === "boolean"
+      ? message.linearAppNotification : undefined
+    const linearIssueLinks = linearAppNotification && Array.isArray(message.linearIssueLinks)
+      ? [...new Set(message.linearIssueLinks.slice(0, 10).map((value) => linearIssueLink(value)?.url).filter(Boolean))]
+      : []
     return {
-      id: text(message.id, 500, "Message ID"), source: option(message.source || source, sources, "message source"),
-      author: text(message.author, 200, "Author"), body: text(message.body, 12_000, "Message", true),
+      id: text(message.id, 500, "Message ID"), source: messageSource, author, body: text(message.body, 12_000, "Message", true),
       date: date(message.date, "Message date"), url: link(message.url),
+      ...(linearAppNotification !== undefined && { linearAppNotification }),
+      ...(linearIssueLinks.length && { linearIssueLinks }),
     }
   })
   const findings = list(input.findings ?? [], 40, "Findings").map((finding) => {
@@ -284,13 +321,13 @@ export function addRunFindings(item, input, at = now()) {
     try { url = link(entry.url) } catch { continue }
     if (!url) continue
     const { source } = sourceForUrl(new URL(url))
-    sourced.push({ source: sources.includes(source) ? source : "agent", text: evidence, url, fromRun: true })
+    sourced.push({ source: sources.includes(source) ? source : "agent", text: evidence, url, fromRun: true, recordedAt: at })
   }
 
   const existing = item.findings ?? []
   const findings = mergeRunFindings(existing, sourced)
   if (existing.length === findings.length && existing.every((finding, index) => finding === findings[index])) return item
-  return { ...item, findings, ...(findings.length > existing.length && { findingsAt: at }) }
+  return { ...item, findings, ...(!existing.length && { findingsAt: at }) }
 }
 
 export function ingest(state, rawItems) {
@@ -315,7 +352,17 @@ export function ingest(state, rawItems) {
     const replies = agentReply ? previous.replies.map((reply) => reply.id === reviewReplyId && reply.agentReply !== agentReply
       ? { ...reply, agentReply, agentReplyAt: now() } : reply) : previous?.replies
     const incomingMessages = previous?.enrichment ? entry.messages.filter((message) => message.id !== entry.id) : entry.messages
-    const messages = [...new Map([...(previous?.messages || []), ...incomingMessages].map((message) => [message.id, message])).values()].sort(compareMessages)
+    const mergedMessages = new Map((previous?.messages ?? []).map((message) => [message.id, message]))
+    for (const { linearAppNotification, ...message } of incomingMessages) {
+      const saved = mergedMessages.get(message.id)
+      const sameEvidence = saved && saved.source === message.source && saved.author === message.author &&
+        saved.url === message.url && saved.body === message.body
+      const fromLinearApp = linearAppNotification ?? (sameEvidence && saved.linearAppNotification)
+      const linearIssueLinks = fromLinearApp && (message.linearIssueLinks ?? (sameEvidence ? saved.linearIssueLinks : undefined))
+      mergedMessages.set(message.id, { ...message, ...(fromLinearApp && { linearAppNotification: true }), ...(linearIssueLinks && { linearIssueLinks }) })
+    }
+    const messages = [...mergedMessages.values()].sort(compareMessages)
+    const reviewSourceUrl = slackReviewSource(entry.source, messages)
     const subtasks = entry.subtasks?.map((task) => {
       const old = previous?.subtasks?.find((entry) => entry.id === task.id)
       return { ...task, title: old?.titleOverride ?? task.title, titleOverride: old?.titleOverride, done: old?.done ?? false, dismissal: old?.dismissal }
@@ -340,7 +387,14 @@ export function ingest(state, rawItems) {
       if (merged.availableAt && merged.dueAt && merged.availableAt > merged.dueAt) merged.availableAt = merged.dueAt
       return versionRecommendation(merged, { ...entry, messages, reviewedReplyId })
     })
-    const findings = mergeRunFindings(entry.findings, previous?.findings?.filter((finding) => finding.fromRun) ?? [])
+    const priorFindings = previous?.findings ?? []
+    const findingsByKey = new Map(priorFindings.map((finding) => [findingKey(finding), finding]))
+    const reviewedAt = now()
+    const findings = mergeRunFindings(entry.findings, priorFindings.filter((finding) => finding.fromRun)).map((finding) => {
+      const prior = findingsByKey.get(findingKey(finding))
+      const recordedAt = prior ? prior.recordedAt : reviewedAt
+      return recordedAt ? { ...finding, recordedAt } : finding
+    })
     const basisFields = [messages, entry.findings, entry.proposal, entry.recipient, entry.draft, entry.url]
     if (recommendations) basisFields.push(recommendations)
     if (reviewedReplyId) basisFields.push(reviewedReplyId)
@@ -350,7 +404,7 @@ export function ingest(state, rawItems) {
     const result = {
       ...entry, ...previous?.corrections, corrections: previous?.corrections,
       folderId: previous?.folderOverride ? previous.folderId : folderId, folderOverride: previous?.folderOverride,
-      messages, themes: entry.themes ?? previous?.themes, appointmentAt: entry.appointmentAt ?? previous?.appointmentAt,
+      messages, ...(reviewSourceUrl && { reviewSourceUrl }), themes: entry.themes ?? previous?.themes, appointmentAt: entry.appointmentAt ?? previous?.appointmentAt,
       subtasks, recommendations, enrichment: previous?.enrichment,
       basis, closedAt, resolution: resolvedAtSource ? entry.resolution : reopened ? null : previous?.resolution || null,
       closedBy: resolvedAtSource ? "source" : reopened ? null : previous?.closedBy || null,
@@ -361,7 +415,7 @@ export function ingest(state, rawItems) {
       taskEdits: previous?.taskEdits,
       dismissedDrafts: previous?.dismissedDrafts,
       dismissedTasks: previous?.dismissedTasks,
-      findings, findingsAt: findings.length && JSON.stringify(findings) !== JSON.stringify(previous?.findings) ? now() : previous?.findingsAt,
+      findings, findingsAt: !priorFindings.length && findings.length ? reviewedAt : previous?.findingsAt,
       subtasksAt: subtasks?.length && JSON.stringify(subtasks) !== JSON.stringify(previous?.subtasks) ? now() : previous?.subtasksAt,
     }
     delete result.reopen
@@ -624,6 +678,19 @@ export function correctItem(item, input, actor) {
 
 export function patchItem(item, input, { actor = "you", queue = [] } = {}) {
   const result = { ...item, overrides: { ...item.overrides } }
+  if (input.reviewSourceUrl !== undefined) {
+    const url = link(text(input.reviewSourceUrl, 4000, "Review source link", true))
+    if (url) {
+      const destination = new URL(url)
+      requireValue(!destination.port && reviewSources.includes(sourceForUrl(destination).source) &&
+        (destination.pathname !== "/" || destination.hash || destination.search), "Choose a direct link to a reviewable source.")
+    }
+    if (url !== (item.overrides?.reviewSourceUrl ?? "")) {
+      if (url) result.overrides.reviewSourceUrl = url
+      else delete result.overrides.reviewSourceUrl
+      event(result, `Review source ${url ? "updated" : "reset"} by ${actor}`)
+    }
+  }
   if (input.disposition != null) result.overrides.disposition = option(input.disposition, dispositions, "disposition")
   if (input.priority != null) {
     result.overrides.priority = option(input.priority, priorities, "priority")

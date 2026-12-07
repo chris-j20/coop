@@ -90,13 +90,18 @@ function threadReviewLink(value, savedSource) {
   return { url: url.href, source: savedSource ?? (reviewSources.includes(source) ? source : null) }
 }
 
-function originalThread(item, body, source) {
+function originalThread(item, body, source, coverage) {
   const matches = (link) => link && (!source || link.source === source)
   if (/https?:\/\//i.test(body)) {
     const [url, other] = linksIn(body)
     const link = url && !other && threadReviewLink(url.href)
     return matches(link) ? link : undefined
   }
+  const reviewLink = threadReviewLink(item.overrides?.reviewSourceUrl)
+  if (matches(reviewLink)) return reviewLink
+  const automaticLink = item.messages?.some((message) => message.source === "slack" && message.linearAppNotification)
+    && threadReviewLink(item.reviewSourceUrl)
+  if (matches(automaticLink) && (!coverage || coverage[automaticLink.source]?.enabled)) return automaticLink
   const savedLink = reviewSources.includes(item.source) && threadReviewLink(item.url, item.source)
   if (matches(savedLink)) return savedLink
 
@@ -113,7 +118,7 @@ export function pastedThreadLink(item) {
   return Boolean(typeof item.replies?.at(-2)?.threadReviewRequest === "string" && /^https?:\/\/\S+$/i.test(item.replies.at(-1).body.trim()))
 }
 
-export function applyCoordinatorResult(state, item, replyId, tasks, response, { createdItem, chromeStatus } = {}) {
+export function applyCoordinatorResult(state, item, replyId, tasks, response, { createdItem, chromeStatus, keepApprovedActions } = {}) {
   requireValue(response && operations.includes(response.operation), "The coordinator returned an invalid action.")
   const fallback = { mark_item_done: "Marked done.", mark_item_unread: "Marked unread.", dismiss_task: "I dismissed the task." }[response.operation]
   let reply = response.operation === "request_review" ? "" : text(response.reply, 4000, "Coordinator response", Boolean(fallback)) || fallback
@@ -169,7 +174,7 @@ export function applyCoordinatorResult(state, item, replyId, tasks, response, { 
     const suppliedLink = pastedThreadLink(item)
     const source = text(suppliedLink ? "" : response.target, 50, "Review source", true)
     requireValue(!source || reviewSources.includes(source), "That review source is unavailable.")
-    const link = originalThread(item, current.body, source)
+    const link = originalThread(item, current.body, source, state.sourceCoverage)
     const requestedSource = link?.source || source
     requireValue(!requestedSource || !state.sourceCoverage || state.sourceCoverage[requestedSource]?.enabled,
       "Enable the source in Settings before requesting a review.")
@@ -182,7 +187,7 @@ export function applyCoordinatorResult(state, item, replyId, tasks, response, { 
       reply = chromeStatus === "unpaired" ? "Pair this inbox’s Chrome profile in Settings → Sources. I’ll check the thread once it’s paired."
         : chromeStatus === "unverified" ? "Verify ChatGPT in Settings → Agents. I’ll check the thread once the connection is ready."
         : "I’ll check the original thread in Chrome."
-      queue = queue.map((action) => action.itemId === item.id && !action.delegation?.threadReview && ["approved", "ready", "scheduled"].includes(action.status)
+      if (!keepApprovedActions) queue = queue.map((action) => action.itemId === item.id && !action.delegation?.threadReview && ["approved", "ready", "scheduled"].includes(action.status)
         ? cancelAction(action, "Review the updated source context before approving this action.") : action)
       queue = [...queue, queueBrowserTask({ id: randomUUID(), itemId: item.id, kind: "task", title: "Check the original thread",
         body: previousRequest && !suppliedLink ? `${request}\n\nLatest clarification: ${current.body}` : request,

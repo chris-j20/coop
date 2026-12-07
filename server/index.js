@@ -10,12 +10,13 @@ import { clearUnread, markItemUnread } from "./unread.js"
 import { parseAttachments, saveAttachments, serveAttachment } from "./attachments.js"
 import { createTailnetRelease } from "./tailnet-release.js"
 import { openInboxes, saveFolder } from "./inboxes.js"
-import { claimSource, expireSourceClaim, finishSource, sourceReviewActive, sourceStatus } from "./source-sync.js"
+import { claimSource, expireSourceClaim, finishSource, retryFailedSources, sourceReviewActive, sourceStatus } from "./source-sync.js"
 import { createSourceIdentityLookup } from "./source-identity.js"
 import { pollReviewBridge } from "./review-bridge.js"
 import { browserTaskActive, claimBrowserTask, expireBrowserTasks, finishBrowserTask, pendingBrowserTask } from "./browser-tasks.js"
 import { chromePairing, openChromeConnections, runChromeInvestigation, verifyChromeConnection } from "./chrome-worker.js"
 import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
+import { chromeReviewItems, runChromeSourceReview } from "./chrome-source-review.js"
 import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator, pastedThreadLink } from "./coordinator.js"
 import { activateStagedRelease, delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
@@ -25,6 +26,7 @@ import { agentProviders } from "../shared/agents.js"
 import { actionRecommendationId, isActiveAction, isCurrentAction, isUpcomingTask, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { folderPaths } from "../shared/folders.js"
 import { inboxRoute } from "../shared/routes.js"
+import { reviewDays, reviewWaitingForWindow, scheduledReviewDue, validReviewWindow } from "../shared/review-schedule.js"
 
 const args = new Set(process.argv.slice(2))
 const demoMode = args.has("--demo")
@@ -151,13 +153,15 @@ function status(inbox) {
   return { ...state, items, unreadCount: inboxes.unreadCount(), demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
     chromePaired: Boolean(chromeConnections.get(inbox.info.id, state.browserAccess?.profile)),
     sourceSync: sourceStatus({ ...state, sourceReview }, agentsPaused()),
+    reviewWaitingForWindow: reviewWaitingForWindow(state),
     coordinatorBusy: Boolean(turn), coordinatorWorkingOn: turn?.itemId ?? null, coordinatorMessageId: turn?.messageId ?? null }
 }
 
-function requestScan(inbox, state, type = "requested") {
+function requestScan(inbox, state, type = "requested", source) {
+  if (source && state.scans.requestedAt) return state
   const scans = recordReview(state.scans, type)
   if (scans === state.scans) return state
-  return inbox.save({ ...state, scans }, "Request digest review")
+  return inbox.save({ ...state, scans: source ? { ...scans, requestedSource: source } : scans }, "Request digest review")
 }
 
 api.get("/state", (req, res) => res.json(status(req.inbox)))
@@ -295,7 +299,7 @@ api.get("/work", (req, res) => {
   res.json({
     inbox: req.inbox.info,
     agentsPaused: paused,
-    scan: { ...state.scans, ...(paused && { requestedAt: null }), lookbackDays: state.settings.days, frequencyMinutes: state.settings.minutes,
+    scan: { ...state.scans, ...((paused || reviewWaitingForWindow(state)) && { requestedAt: null }), lookbackDays: state.settings.days, frequencyMinutes: state.settings.minutes,
       scheduleEnabled: state.settings.scheduleEnabled ?? state.settings.minutes > 0 },
     outstanding: paused ? [] : state.items.filter((item) => !item.closedAt && !pendingContextReply(item) && ["Must act", "Can contribute"].includes(item.overrides.disposition || item.disposition)),
     contextReviews: paused ? [] : state.items.filter(pendingContextReply),
@@ -413,6 +417,32 @@ api.post("/items/:id/enrich", (req, res) => {
   res.json(item)
 })
 
+function threadReviewChromeStatus(inboxId, state) {
+  if (!chromeConnections.get(inboxId, state.browserAccess?.profile)) return "unpaired"
+  if (!activeConnection({ provider: "chatgpt" })) return "unverified"
+}
+
+api.post("/items/:id/review-source", (req, res) => {
+  const inbox = req.inbox
+  const state = inbox.get()
+  const item = getItem(state, req.params.id)
+  requireValue(activeConnection(state.orchestrator), "Connect the inbox orchestrator in Settings → Agents before reviewing a source.")
+  requireValue(!coordinatorRuns.has(inbox.info.id), "The coordinator is already working on a message in this inbox.")
+  requireValue(!pendingContextReply(item), "Finish reviewing the item’s pending reply first.")
+  requireValue(!state.queue.some((action) => action.itemId === item.id && action.delegation?.threadReview && isActiveAction(action)),
+    "A source review is already queued or running for this item.")
+  const recorded = addContextReply(state, item, {
+    body: "Re-review the original source for updates and add new findings with source links.", messageId: randomUUID(),
+  }, { coordinator: true })
+  const sent = getItem(recorded, item.id)
+  const reply = sent.replies.at(-1)
+  const next = applyCoordinatorResult(recorded, sent, reply.id, [], { operation: "request_review", target: "" },
+    { chromeStatus: threadReviewChromeStatus(inbox.info.id, state), keepApprovedActions: true })
+  inbox.save(next, "Request item source review")
+  startPendingChromeTask()
+  res.status(202).json({ id: item.id, reply: getItem(next, item.id).replies.at(-1).agentReply })
+})
+
 api.post("/items/:id/replies", async (req, res) => {
   const state = req.inbox.get()
   const item = getItem(state, req.params.id)
@@ -464,11 +494,7 @@ api.post("/items/:id/replies", async (req, res) => {
           if (!res.headersSent) return res.status(201).json({ id: item.id, coordinator: true, closed: Boolean(item.closedAt), location })
           return
         }
-        let chromeStatus
-        if (turn.response.operation === "request_review") {
-          if (!chromeConnections.get(inboxId, latest.browserAccess?.profile)) chromeStatus = "unpaired"
-          else if (!activeConnection({ provider: "chatgpt" })) chromeStatus = "unverified"
-        }
+        const chromeStatus = turn.response.operation === "request_review" ? threadReviewChromeStatus(inboxId, latest) : undefined
         next = applyCoordinatorResult(latest, sent, reply.id, tasks, turn.response, { chromeStatus })
         if (sessionId && !orchestrator.sessionId) next.orchestrator = { ...orchestrator, sessionId }
       } catch (error) {
@@ -569,10 +595,10 @@ api.post("/scan/request", (req, res) => {
   res.json(status(req.inbox))
 })
 
-function claimInboxSource(inbox) {
+function claimInboxSource(inbox, target) {
   const state = inbox.get()
   const current = expireSourceClaim(state)
-  const claim = claimSource(current)
+  const claim = claimSource(current, Date.now(), target)
   if (claim || current !== state) inbox.save(claim?.state ?? current, claim ? "Start browser source review" : "Expire source review claim")
   return claim?.work ? { inbox: inbox.info, ...claim.work } : null
 }
@@ -584,6 +610,67 @@ function finishInboxSource(inbox, report) {
   queueMicrotask(startPendingChromeTask)
   return next.scans
 }
+
+async function runPairedSourceSync(inbox, request, connection, signal, target) {
+  while (!signal.aborted && activeConnection({ provider: "chatgpt" })) {
+    const current = inbox.get()
+    const paired = chromeConnections.get(inbox.info.id, current.browserAccess?.profile)
+    if (current.scans.requestedAt !== request || paired?.token !== connection.token || paired?.directory !== connection.directory) break
+    const work = claimInboxSource(inbox, target)
+    if (!work) break
+    try {
+      const report = await runChromeSourceReview(work, connection, signal)
+      if (signal.aborted) break
+      const items = report.success ? chromeReviewItems(report.items, work, inbox.get().items) : []
+      finishInboxSource(inbox, { ...report, claimId: work.claimId, items })
+    } catch (error) {
+      if (signal.aborted) break
+      finishInboxSource(inbox, { claimId: work.claimId, success: false, summary: error.status === 400 ? error.message
+        : "The paired Chrome worker did not complete this source review. Retry when Chrome and ChatGPT are available." })
+    }
+  }
+}
+
+api.post("/scan/run-chrome", (req, res) => {
+  requireValue(res.locals.coopLocal && !demoMode, "Use the local Coop CLI to start a paired Chrome review.")
+  const inbox = req.inbox
+  const state = inbox.get()
+  const { source, immediate } = req.body ?? {}
+  requireValue(immediate === undefined || (immediate === true && source === undefined), "Choose a full review or a single source.")
+  const scheduled = source === undefined && !immediate
+  if (scheduled && (agentsPaused() || reviewWaitingForWindow(state) ||
+    (!state.scans.requestedAt && !scheduledReviewDue(state, inbox.createdAt || startedAt)))) {
+    return res.json({ requestedAt: null })
+  }
+  requireValue(activeConnection({ provider: "chatgpt" }), "Resume agents and verify ChatGPT before starting a paired Chrome review.")
+  const connection = chromeConnections.get(inbox.info.id, state.browserAccess?.profile)
+  requireValue(connection, "Pair the inbox’s Chrome profile in Settings → Sources before starting a review.")
+  requireValue(Object.entries(state.sourceCoverage ?? {}).some(([source, entry]) => reviewSources.includes(source) && entry.enabled),
+    "Enable at least one source in Settings before starting a review.")
+  requireValue(!chromeRun && !inboxes.list().some(({ id }) => {
+    const current = inboxes.get(id).get()
+    return sourceReviewActive(current) || browserTaskActive(current)
+  }), "The browser worker already has work in progress.")
+  if (source !== undefined) {
+    requireValue(reviewSources.includes(source) && state.sourceCoverage?.[source]?.enabled, "Choose an enabled source.")
+    requireValue(!state.scans.requestedAt || !state.scans.requestedSource || state.scans.requestedSource === source,
+      "The pending review is for a different source.")
+    const receipt = state.sourceReview?.sources?.[source]
+    requireValue(!state.scans.requestedAt || receipt?.request !== state.scans.requestedAt || receipt.error,
+      "This source has already synced for the pending review.")
+  }
+  const cleaned = expireSourceClaim(state)
+  const prepared = retryFailedSources(cleaned, source)
+  if (prepared !== state) inbox.save(prepared, "Requeue failed Chrome source reviews")
+  const requested = requestScan(inbox, prepared, scheduled ? "scheduled" : "requested", source)
+  const controller = new AbortController()
+  chromeRun = controller
+  const request = requested.scans.requestedAt
+  void runPairedSourceSync(inbox, request, connection, controller.signal, source)
+    .catch(() => console.error("Could not record the paired Chrome source review."))
+    .finally(() => { chromeRun = undefined; startPendingChromeTask() })
+  res.status(202).json({ requestedAt: request })
+})
 
 function startPendingChromeTask() {
   if (demoMode || chromeRun || !activeConnection({ provider: "chatgpt" })) return
@@ -673,11 +760,16 @@ api.post("/scan/finish", (req, res) => {
 
 api.patch("/settings", (req, res) => {
   const state = req.inbox.get()
-  const { days, minutes, scheduleEnabled } = req.body || {}
+  const { days, minutes, scheduleEnabled, scheduleWindows } = req.body || {}
   requireValue(Number.isInteger(days) && days >= 1 && days <= 365, "Lookback must be 1–365 days.")
   requireValue(Number.isInteger(minutes) && minutes >= 0 && minutes <= 1440, "Schedule must be 0–1440 minutes.")
   requireValue(scheduleEnabled == null || (typeof scheduleEnabled === "boolean" && (!scheduleEnabled || minutes > 0)), "Choose a frequency for scheduled reviews.")
   const settings = { ...state.settings, days, minutes, scheduleEnabled: scheduleEnabled ?? minutes > 0 }
+  if (scheduleWindows !== undefined) {
+    requireValue(Array.isArray(scheduleWindows) && scheduleWindows.length === reviewDays.length && scheduleWindows.every(validReviewWindow),
+      "Choose a start and end on the half-hour for each day.")
+    settings.scheduleWindows = scheduleWindows.map(({ enabled, start, end }) => ({ enabled, start, end }))
+  }
   req.inbox.save({ ...state, settings }, "Update review schedule")
   res.json(settings)
 })
@@ -984,10 +1076,7 @@ function tick() {
       const state = expireBrowserTasks(expireSourceClaim(escalations, Date.now(), agentsPaused()), agentsPaused())
       if (state !== previous) inbox.save(state, state !== escalations ? "Expire browser claims" : "Advance scheduled follow-ups")
       if (demoMode || agentsPaused()) continue
-      if (!state.scans.requestedAt && state.settings.minutes && state.settings.scheduleEnabled !== false) {
-        const last = Date.parse(state.scans.finishedAt || inbox.createdAt || startedAt)
-        if (Date.now() - last >= state.settings.minutes * 60_000) requestScan(inbox, state, "scheduled")
-      }
+      if (scheduledReviewDue(state, inbox.createdAt || startedAt)) requestScan(inbox, state, "scheduled")
     } catch (error) {
       console.error(error.message)
     }

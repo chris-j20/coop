@@ -58,7 +58,13 @@ export function conversationEntries(item, actions, pending) {
   }
   const request = item.openingRequest
   if (request && !item.replies?.some(({ id }) => id === request.id)) add("opening-request", request.id, request.date, request)
-  if (item.findings?.length) add("investigation", item.id, item.findingsAt || reviewedAt, item.findings)
+  const investigations = new Map()
+  for (const finding of item.findings ?? []) {
+    const at = finding.recordedAt || item.findingsAt || reviewedAt || ""
+    if (!investigations.has(at)) investigations.set(at, [])
+    investigations.get(at).push(finding)
+  }
+  for (const [at, findings] of investigations) add("investigation", `${item.id}:${at}`, at, findings)
   if (item.closedBy === "source" && item.resolution?.quote) add("resolution", item.id, item.closedAt, item.resolution.quote)
   for (const event of item.activity || []) {
     if ((reviewEvent.test(event.text) && (versions.size || item.findings?.length)) ||

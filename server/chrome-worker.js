@@ -71,20 +71,20 @@ export function openChromeConnections(file) {
   }
 }
 
-function chromeToolArgs(directory) {
+function chromeToolArgs(directory, background = true) {
   const cli = join(dirname(require.resolve("@playwright/mcp/package.json")), "cli.js")
-  const args = [cli, "--extension", "--browser", "chrome", "--profile-dir-name", directory, "--background", "--session-name", "Coop",
+  const args = [cli, "--extension", "--browser", "chrome", "--profile-dir-name", directory, ...(background ? ["--background"] : []), "--session-name", "Coop",
     "--image-responses", "omit", "--codegen", "none", "--redact-url-params", "access_token,code,token"]
   // macOS can deny a LaunchAgent access to Chrome profile files. Chrome can open its own profile.
   if (process.platform === "darwin" && existsSync(macChrome)) args.push("--executable-path", macChrome)
   return args
 }
 
-export function chromeAgentOptions({ directory, token }) {
+export function chromeAgentOptions({ directory, token }, { background = true, enabledTools = chromeTools } = {}) {
   const config = {
     command: process.execPath,
-    args: chromeToolArgs(directory),
-    enabled_tools: chromeTools,
+    args: chromeToolArgs(directory, background),
+    enabled_tools: enabledTools,
     default_tools_approval_mode: "approve",
     env_vars: [tokenVariable],
     required: true,
