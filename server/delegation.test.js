@@ -31,6 +31,26 @@ test("project discovery keeps configured aliases and only includes real local ch
   } finally { rmSync(scratch, { recursive: true, force: true }) }
 })
 
+test("project discovery searches one level of grouping folders after direct checkouts", (t) => {
+  const scratch = mkdtempSync(join(tmpdir(), "coop-grouped-projects-"))
+  t.after(() => rmSync(scratch, { recursive: true, force: true }))
+  const root = join(scratch, "repositories")
+  const group = join(root, "j20-host")
+  const nested = join(group, "j20-host")
+  const direct = join(root, "shared")
+  const outside = join(scratch, "outside")
+  for (const path of [nested, direct, outside, join(group, "shared"), join(group, ".hidden"),
+    join(group, "extra", "too-deep"), join(direct, "submodule")]) {
+    execFileSync("git", ["init", "-q", path])
+  }
+  symlinkSync(outside, join(group, "linked"))
+
+  const projects = loadProjects(scratch, null, root)
+  assert.deepEqual([...projects.keys()].sort(), ["j20-host", "shared"])
+  assert.equal(projects.get("j20-host").path, realpathSync(nested))
+  assert.equal(projects.get("shared").path, realpathSync(direct))
+})
+
 test("routing includes checkouts named in the task or item folder without sharing local paths", () => {
   const projects = new Map([
     ["dashboard", { id: "dashboard", name: "Dashboard", path: "/local/dashboard" }],

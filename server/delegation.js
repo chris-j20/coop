@@ -16,6 +16,12 @@ function isGitCheckout(path) {
     : info.isFile() && readFileSync(marker, "utf8").startsWith("gitdir: ")
 }
 
+function visibleDirectories(path) {
+  return readdirSync(path, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .map((entry) => join(path, entry.name))
+}
+
 export function loadProjects(directory, checkout, repositories = process.env.COOP_REPOSITORIES_DIR ?? join(homedir(), "Repositories")) {
   const projects = new Map()
   const file = process.env.COOP_PROJECTS_FILE || join(directory, "projects.json")
@@ -40,20 +46,26 @@ export function loadProjects(directory, checkout, repositories = process.env.COO
   function discover(path) {
     try {
       const cwd = realpathSync(path)
-      if (knownPaths.has(cwd) || cwd === parse(cwd).root) return
-      if (!isGitCheckout(cwd)) return
+      if (cwd === parse(cwd).root || !isGitCheckout(cwd)) return false
+      if (knownPaths.has(cwd)) return true
       const checkoutName = basename(cwd)
       const id = checkoutName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
-      if (!id || projects.has(id)) return
+      if (!id || projects.has(id)) return true
       projects.set(id, { id, name: checkoutName, checkoutName, path: cwd })
       knownPaths.add(cwd)
-    } catch {}
+      return true
+    } catch {
+      return false
+    }
   }
   if (checkout) discover(checkout)
   if (repositories && isAbsolute(repositories)) {
     try {
-      for (const entry of readdirSync(repositories, { withFileTypes: true })) {
-        if (entry.isDirectory() && !entry.name.startsWith(".")) discover(join(repositories, entry.name))
+      const groups = visibleDirectories(repositories).filter((path) => !discover(path))
+      for (const group of groups) {
+        try {
+          for (const path of visibleDirectories(group)) discover(path)
+        } catch {}
       }
     } catch (error) {
       if (error.code !== "ENOENT") console.error("Could not scan the coop repositories directory.")

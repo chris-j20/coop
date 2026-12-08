@@ -20,12 +20,12 @@ import { chromeReviewItems, runChromeSourceReview } from "./chrome-source-review
 import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator, pastedThreadLink } from "./coordinator.js"
 import { activateStagedRelease, delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
-import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, addRunFindings, cancelAction, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text } from "./digest.js"
+import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, addRunFindings, cancelAction, cosideTodos, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text, updateCosideTodo } from "./digest.js"
 import { demo } from "./demo.js"
 import { agentProviders } from "../shared/agents.js"
 import { actionRecommendationId, isActiveAction, isCurrentAction, isUpcomingTask, needsDeployment, pendingContextReply, pendingRecommendations, requiresHuman } from "../shared/item-actions.js"
 import { folderPaths } from "../shared/folders.js"
-import { inboxRoute } from "../shared/routes.js"
+import { cosideUrl, inboxRoute } from "../shared/routes.js"
 import { reviewDays, reviewWaitingForWindow, scheduledReviewDue, validReviewWindow } from "../shared/review-schedule.js"
 
 const args = new Set(process.argv.slice(2))
@@ -50,6 +50,7 @@ app.disable("x-powered-by")
 const localHosts = new Set(["localhost:" + port, "127.0.0.1:" + port])
 const tailnetHosts = new Set((process.env.COOP_ALLOWED_HOSTS || "").toLowerCase().split(",").map((host) => host.trim()).filter(Boolean))
 const tailnetUser = process.env.COOP_TAILSCALE_USER?.trim().toLowerCase()
+const cosideWebUrl = cosideUrl(process.env.COOP_COSIDE_WEB_URL)
 const password = process.env.COOP_ACCESS_TOKEN || ""
 const tailnetRelease = dev || demoMode ? null : createTailnetRelease({ checkout: realpathSync(root), port, allowedHosts: tailnetHosts, password })
 const isMutation = (method) => !["GET", "HEAD", "OPTIONS"].includes(method)
@@ -150,7 +151,7 @@ function status(inbox) {
   const { sourceReview, ...state } = inbox.get()
   const items = recoverOpeningRequests(state.items, inboxes.list().map(({ id }) => id === inbox.info.id ? state : inboxes.get(id).get()))
   const turn = coordinatorRuns.get(inbox.info.id)
-  return { ...state, items, unreadCount: inboxes.unreadCount(), demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
+  return { ...state, items, cosideWebUrl, unreadCount: inboxes.unreadCount(), demo: demoMode, inbox: inbox.info, agentsPaused: agentsPaused(), coordinatorReady: Boolean(activeConnection(state.orchestrator)),
     chromePaired: Boolean(chromeConnections.get(inbox.info.id, state.browserAccess?.profile)),
     sourceSync: sourceStatus({ ...state, sourceReview }, agentsPaused()),
     reviewWaitingForWindow: reviewWaitingForWindow(state),
@@ -165,6 +166,20 @@ function requestScan(inbox, state, type = "requested", source) {
 }
 
 api.get("/state", (req, res) => res.json(status(req.inbox)))
+
+api.get("/coside/todos", (req, res) => {
+  if (!res.locals.coopLocal) return res.sendStatus(403)
+  res.json({ todos: cosideTodos(req.inbox.get()) })
+})
+
+api.put("/coside/todos", (req, res) => {
+  if (!res.locals.coopLocal) return res.sendStatus(403)
+  const state = req.inbox.get()
+  const next = updateCosideTodo(state, req.body)
+  if (next !== state) req.inbox.save(next, "Update Coside todo")
+  res.json({ todos: cosideTodos(next) })
+})
+
 
 api.post("/folders", (req, res) => res.status(201).json(saveFolder(req.inbox, null, req.body ?? {})))
 api.patch("/folders/:id", (req, res) => res.json(saveFolder(req.inbox, req.params.id, req.body ?? {})))

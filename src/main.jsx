@@ -22,7 +22,7 @@ import { awaitsDeployment, canDelegateQueuedTask, delegationReviewReason, hasIte
 import { capturedBrief, conversationEntries, groupReplyEffects, groupTaskChanges, groupTimelineTimes, reviewHistory, taskActivityParts } from "../shared/conversation.js"
 import { folderPaths, folderSubtreeIds, folderTree } from "../shared/folders.js"
 import { attachmentImages, attachmentLimits, maxAttachmentBytes, maxAttachments, maxMessageAttachmentBytes } from "../shared/attachments.js"
-import { allInboxesId, inboxPath, itemPath, readRoute } from "../shared/routes.js"
+import { allInboxesId, cosideUrl, inboxPath, itemPath, readRoute } from "../shared/routes.js"
 import { useItemNotifications } from "./item-notifications.js"
 import { applyTint, readTint, saveTint, tintContrast, tintPresets } from "./primary-tint.js"
 import { taskSource } from "../shared/task-source.js"
@@ -31,9 +31,9 @@ import "@fontsource-variable/geist"
 import "./index.css"
 
 const stages = [["Inbox", Inbox], ["Queue", Bot], ["Completed", SquareCheck], ["Activity", Activity]]
-const names = { coop: "Coop", gmail: "Gmail", outlook: "Outlook", slack: "Slack", linear: "Linear", figma: "Figma", notion: "Notion", calendar: "Calendar", firebase: "Firebase", x: "𝕏", agent: "Agent" }
+const names = { coside: "Coside", coop: "Coop", gmail: "Gmail", outlook: "Outlook", slack: "Slack", linear: "Linear", figma: "Figma", notion: "Notion", calendar: "Calendar", firebase: "Firebase", x: "𝕏", agent: "Agent" }
 const favicons = { gmail: "gmail.ico", outlook: "outlook.ico", slack: "slack.png", linear: "linear.ico", figma: "figma.png", notion: "notion.ico", calendar: "calendar.ico", firebase: "firebase.png" }
-const sourceImages = { coop: "/coop.svg", x: xLogo }
+const sourceImages = { coside: "/source-icons/coside.svg", coop: "/coop.svg", x: xLogo }
 const priorityLabels = { urgent: "Escalated", today: "Due today", normal: "Normal", low: "Low" }
 const actionStatuses = {
   approved: ["Approved", "indigo"], ready: ["Ready for agent", "indigo"], scheduled: ["Scheduled", "indigo"], claimed: ["In progress", "indigo"],
@@ -222,6 +222,9 @@ function visibleItem(item, state, inbox) {
       && (!state.sourceCoverage || state.sourceCoverage[reference?.source]?.enabled))) {
       values.sourceReference = reference
     }
+  }
+  if (item.cosideChat) values.sourceReference = {
+    source: "coside", name: names.coside, url: cosideUrl(state.cosideWebUrl, item.cosideChat.key),
   }
   if (values.sourceReference && !values.sourceIds.includes(values.sourceReference.source)) values.sourceIds.push(values.sourceReference.source)
   values.sourceUrl = item.url || [...item.messages].reverse().find((message) => message.source === item.source && message.url)?.url
@@ -821,7 +824,9 @@ function ActivityFeed({ states, inboxes, onSelect, onOpenItem, selection, combin
 }
 
 function InboxPickerMark({ inbox, folder, filled = false, selected = false }) {
-  if (filled && inbox.id === allInboxesId) return <img className="inbox-picker-mark size-[1.65rem]" src="/coop.svg" alt="" />
+  if (filled && inbox.id === allInboxesId) return <svg className="inbox-picker-mark size-[1.65rem]" viewBox="19 19 92 92" aria-hidden="true">
+    <use href="/coop.svg?v=2#glyph" />
+  </svg>
   const color = folder?.color ?? inbox.color
   const Icon = folder ? (selected ? FolderOpen : FolderClosed) : Inbox
   if (!filled) return <Icon aria-hidden="true" className="inbox-picker-mark inbox-picker-glyph size-4 text-current"
@@ -2062,7 +2067,7 @@ function ConversationTimeline({ item, events, unreadEntries, header, pageScroll,
     {upcoming.length > 0 && <section className="detail-tasks" aria-label="Upcoming tasks">
       <Button type="button" variant="ghost" size="sm" className="section-toggle detail-upcoming-toggle"
         aria-expanded={upcomingExpanded} aria-controls={upcomingId} onClick={toggleUpcoming}>
-        <ChevronRight /> Upcoming <CountBadge count={upcoming.length} />
+        <span>Upcoming</span><CountBadge count={upcoming.length} /><ChevronRight aria-hidden="true" />
       </Button>
       <div id={upcomingId} className="upcoming-task-cards" hidden={!upcomingExpanded}>{upcoming.map(renderEvent)}</div>
     </section>}
@@ -2597,7 +2602,7 @@ function App({ inbox, inboxes, deletedInboxes, selectedFolder, openedItem, conte
                     <section className="row-group" aria-label={group.label}>
                       {group.collapseId ? <Button variant="ghost" size="sm" className="section-toggle" aria-expanded={group.expanded} aria-controls={group.collapseId}
                         onClick={() => animateView("list", group.onToggle)}>
-                        <ChevronRight /> {group.label} <CountBadge count={group.entries.length} />
+                        <span>{group.label}</span><CountBadge count={group.entries.length} /><ChevronRight aria-hidden="true" />
                       </Button> : <div className="group-label">{group.label}<CountBadge count={group.entries.length} urgent={group.label === "Escalated"} />
                         {group.processed && group.entries.length > 0 && <Button variant="ghost" size="sm" className="dismiss-group" disabled={busy}
                           aria-label={"Dismiss all in " + group.label} onClick={() => void dismissGroup(group).catch(() => {})}>Dismiss all</Button>}

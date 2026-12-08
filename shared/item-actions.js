@@ -75,7 +75,7 @@ export function itemDeadline(item, actionable) {
 export function pendingRecommendations(item, queue, at = Date.now()) {
   if (pendingContextReply(item)) return []
   return itemRecommendations(item).flatMap((entry) => {
-    if (dismissedProposal(item, entry)) return []
+    if (dismissedProposal(item, entry) || item.cosideCompleted?.includes(entry.id)) return []
     if (entry.schedule && !nextFollowUp(entry.schedule, at)) return []
     const attempts = queue.filter((action) => action.itemId === item.id && actionRecommendationId(action) === entry.id)
     if (attempts.some(isActiveAction)) return []

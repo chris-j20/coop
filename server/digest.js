@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import { actionRecommendationId, hasItemActions, isCurrentAction, isUpcomingTask, itemDeadline, itemRecommendations, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
+import { actionRecommendationId, dismissedProposal, hasItemActions, isCurrentAction, isUpcomingTask, itemDeadline, itemRecommendations, needsDelegationReview, needsDeployment, pendingContextReply, pendingRecommendations } from "../shared/item-actions.js"
 import { proposalVersions, reviewHistory } from "../shared/conversation.js"
 import { followUpStillOpen, nextFollowUp } from "../shared/follow-ups.js"
 import { scheduledReviewPending } from "../shared/review-schedule.js"
@@ -470,6 +470,96 @@ export function addManualTask(state, { title, taskTitle, body, brief, folderId }
   return result
 }
 
+
+function cosideTaskDone(item, task, queue) {
+  return (item.cosideCompleted ?? []).includes(task.id) || queue.some((action) =>
+    action.itemId === item.id && actionRecommendationId(action) === task.id && action.basis === task.basis &&
+    (action.status === "done" || action.delegation?.review?.status === "reviewed"))
+}
+
+export function cosideTodos(state) {
+  return state.items.filter((item) => item.cosideChat).flatMap((item) =>
+    itemRecommendations(item).filter((task) => task.id.startsWith("coside:") && !dismissedProposal(item, task)).map((task) => ({
+      chatKey: item.cosideChat.key, itemId: item.id, id: task.id.slice(7), text: task.title,
+      done: Boolean(item.closedAt || cosideTaskDone(item, task, state.queue)),
+    })))
+}
+
+export function updateCosideTodo(state, input) {
+  const chat = input?.chat
+  const key = text(chat?.key, 400, "Coside chat ID")
+  const id = "coside:" + text(input?.id, 36, "Todo ID")
+  requireValue(/^coside:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id), "Invalid todo ID.")
+  const saving = input.text !== undefined
+  const deleting = input.deleted === true
+  requireValue(Number(saving) + Number(deleting) + Number(typeof input.done === "boolean") === 1,
+    "Choose how to change this todo.")
+  const title = saving ? text(input.text, 250, "Todo") : undefined
+  const previous = state.items.find((item) => item.cosideChat?.key === key)
+  const priorTask = previous && itemRecommendations(previous).find((task) => task.id === id)
+  if (priorTask && dismissedProposal(previous, priorTask)) {
+    requireValue(deleting, "This todo has been deleted.")
+    return state
+  }
+  if (deleting && !priorTask) return state
+  if (saving && priorTask?.title === title) return state
+  requireValue(saving || priorTask, "This todo is no longer available.")
+
+  let item = previous && { ...previous }
+  let queue = state.queue
+  if (!item) {
+    const chatTitle = text(chat.title, 250, "Chat title")
+    const href = URL.parse(text(chat.href, 4000, "Chat link"))
+    requireValue(href && ["https:", "codex:", "claude:"].includes(href.protocol) &&
+      !href.username && !href.password, "Invalid chat link.")
+    const added = addManual(state, { title: chatTitle }, "Coside")
+    state = added.state
+    item = { ...added.item, cosideChat: { key, href: href.href } }
+  }
+
+  const attempts = queue.filter((action) => action.itemId === item.id && actionRecommendationId(action) === id)
+  const acting = attempts.some((action) => action.status === "claimed")
+  requireValue(!acting, "This todo has an agent run in progress.")
+  if (saving) {
+    if (item.closedAt) item = patchItem(item, { done: false }, { actor: "Coside", queue })
+    if (priorTask) item = editTaskRecommendation(item, id, { title, body: title }, "Coside")
+    else {
+      const [task] = validateRecommendations([{ id, kind: "task", title, body: title }])
+      item = appendRecommendations(item, [{ ...task, userAdded: true }], now())
+      event(item, "Task added by Coside: " + title)
+    }
+  } else if (deleting) {
+    item = { ...item, proposalHistory: proposalVersions(item), dismissedTasks: [
+      ...(item.dismissedTasks ?? []), { id, basis: priorTask.basis, at: now(), actor: "Coside", note: "" },
+    ] }
+    event(item, "Task dismissed by Coside: " + priorTask.title)
+  } else {
+    const completedHere = (item.cosideCompleted ?? []).includes(id)
+    if (input.done && (item.closedAt || cosideTaskDone(item, priorTask, queue))) return state
+    if (!input.done && !completedHere) {
+      requireValue(!cosideTaskDone(item, priorTask, queue), "This todo was completed in Coop.")
+      if (!item.closedAt) return state
+    }
+    if (!input.done && item.closedAt) item = patchItem(item, { done: false }, { actor: "Coside", queue })
+    const completed = new Set(item.cosideCompleted ?? [])
+    if (input.done) completed.add(id)
+    else completed.delete(id)
+    item = { ...item, cosideCompleted: [...completed] }
+    event(item, (input.done ? "Task marked done by Coside: " : "Task reopened by Coside: ") + priorTask.title)
+  }
+
+  if (priorTask && (saving || deleting || input.done)) {
+    queue = queue.map((action) => attempts.includes(action) && ["approved", "ready", "scheduled"].includes(action.status)
+      ? cancelAction(action, "Todo updated in Coside.") : action)
+  }
+  if (!saving && !item.closedAt && (deleting || input.done) &&
+    !itemRecommendations(item).some((task) => !dismissedProposal(item, task) && !cosideTaskDone(item, task, queue)) &&
+    !item.subtasks?.some((task) => !task.done && !task.dismissal)) {
+    item = patchItem(item, { done: true }, { actor: "Coside", queue })
+  }
+  return { ...state, items: state.items.map((entry) => entry.id === item.id ? item : entry), queue }
+}
+
 export function recoverOpeningRequests(items, states) {
   const legacy = items.filter((item) => item.source === "manual" && !item.openingRequest && item.activity?.some(({ text }) => text === "Added by coop"))
   if (!legacy.length) return items
@@ -727,6 +817,11 @@ export function patchItem(item, input, { actor = "you", queue = [] } = {}) {
     const dismissed = input.dismiss === true
     result.closedAt = now()
     result.closedBy = dismissed ? "dismissed" : "user"
+    if (!dismissed && item.cosideChat) {
+      result.cosideCompleted = itemRecommendations(item).filter((task) => task.id.startsWith("coside:") &&
+        !dismissedProposal(item, task) && (!cosideTaskDone(item, task, queue) || item.cosideCompleted?.includes(task.id)))
+        .map((task) => task.id)
+    }
     result.closureSourceDate = item.messages.at(-1)?.date || result.closedAt
     event(result, dismissed ? `Dismissed by ${actor}` : `Marked done by ${actor}`)
   } else if (input.done === false && item.closedAt) {

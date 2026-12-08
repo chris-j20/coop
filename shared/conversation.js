@@ -4,6 +4,7 @@ export const proposalKey = (entry) => `${entry.id}:${entry.basis}`
 export const capturedBrief = (item) => item.openingRequest && item.messages.find(({ id, author }) => id === item.id && author === "coop")
 const reviewEvent = /^(Reviewed by agent|Reviewed your reply|Draft prepared by agent|Source evidence updated|Enriched by agent)$/
 const actionEvent = /^(Reply approved and queued|Agent task approved and queued|Follow-up scheduled|Action done manually|Task marked done by coop|Agent completed approved action|Agent completed scheduled check|Agent skipped the action|Agent returned action for review)(?::|$)/
+const cosideCompletion = "Task marked done by Coside: "
 const completedTask = (action) => action?.kind === "task" && action.status === "done" && action.completedBy === "user"
 
 export function taskActivityParts(value) {
@@ -43,10 +44,11 @@ export function conversationEntries(item, actions, pending) {
   const pendingByKey = new Map(pending.map((entry) => [proposalKey(entry), entry]))
   const events = []
   const tasks = []
-  const add = (type, id, at, value, { sortAt = at, replyId } = {}) => events.push({ type, id: `${type}:${id}`, at: at || "", sortAt: sortAt || "", value,
+  const add = (type, id, at, value, { sortAt = at, replyId, idType = type } = {}) => events.push({ type, id: `${idType}:${id}`, at: at || "", sortAt: sortAt || "", value,
     ...(replyId && { replyId }) })
   const reviewedAt = item.activity?.findLast((event) => reviewEvent.test(event.text))?.date || item.activity?.at(-1)?.date
   const versions = new Map(proposalVersions(item).map((entry) => [proposalKey(entry), entry]))
+  const cosideCompletions = new Set()
   const actionKey = (action) => proposalKey({ id: actionRecommendationId(action), basis: action.basis })
   const attempts = new Map(actions.map((action) => [actionKey(action), action]))
   const outstanding = (type, id, at, value) => tasks.push({ type, id: `${type}:${id}`, at: at || "", value })
@@ -67,6 +69,19 @@ export function conversationEntries(item, actions, pending) {
   for (const [at, findings] of investigations) add("investigation", `${item.id}:${at}`, at, findings)
   if (item.closedBy === "source" && item.resolution?.quote) add("resolution", item.id, item.closedAt, item.resolution.quote)
   for (const event of item.activity || []) {
+    if (item.cosideChat && event.text.startsWith(cosideCompletion)) {
+      const title = event.text.slice(cosideCompletion.length)
+      const matching = [...versions.values()].filter((task) =>
+        task.id.startsWith("coside:") && task.title === title && task.proposedAt <= event.date)
+      const latest = matching.at(-1)
+      const task = latest && matching.every((entry) => entry.id === latest.id) ? latest : null
+      if (task) cosideCompletions.add(proposalContentKey(task))
+      // Keep the original activity ID so saved unread markers still resolve.
+      add("task-completed", event.id, event.date, { title, body: task?.body || title }, {
+        idType: "activity", replyId: event.replyId,
+      })
+      continue
+    }
     if ((reviewEvent.test(event.text) && (versions.size || item.findings?.length)) ||
       (actions.length && (actionEvent.test(event.text) || event.text.startsWith("Demo "))) ||
       (item.replies?.length && event.text === "Context added by you") ||
@@ -127,14 +142,14 @@ export function conversationEntries(item, actions, pending) {
       current: pendingByKey.get(key) ?? previous?.current, action: attempts.get(key) ?? previous?.action,
       dismissal: dismissedProposal(item, version) ?? previous?.dismissal })
   }
-  for (const { key, version, current, action, dismissal } of shown.values()) {
+  for (const [content, { key, version, current, action, dismissal }] of shown) {
     if (current) {
       const value = { entry: current, editable: true, originalBody: version.body }
       if (current.kind === "reply" && !current.retryActionId && !current.availableAt && !current.dueAt) add("proposal", key, version.proposedAt, value)
       else outstanding(current.retryActionId ? "retry" : "proposal", key, version.proposedAt, value)
     } else if (action && version.kind !== "reply" && isActiveAction(action)) {
       if (!action.delegation) outstanding("approval", action.id, action.date, action)
-    } else if ((action?.delegation || completedTask(action)) && !dismissal) {
+    } else if ((action?.delegation || completedTask(action) || cosideCompletions.has(content)) && !dismissal) {
       continue
     } else {
       const inactive = Boolean(dismissal) || (version.kind === "reply" && (!action || (!isActiveAction(action) && action.status !== "done")))

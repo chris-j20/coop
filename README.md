@@ -42,6 +42,15 @@ Use the inbox switcher at the top left to create or switch inboxes. The default 
 
 Use **Settings → Inboxes** to manage folders. To move a folder with its contents and subfolders, choose **Edit** beside it and change its **Parent folder**. To move an item, open it and choose **Move**, then select the destination inbox and folder. In the main Inbox composer, ask Coop to add a task, request a review, correct an item, or dismiss it. **Activity** shows recent reviews, handoffs, and manual changes across the current view.
 
+## Connect Coside todos
+
+Coside can connect to a selected Coop inbox over localhost. Tasks added in
+Coside appear together under one Coop item per chat and can be approved
+individually. Marking the item done completes its linked todos. Marking all
+linked todos done in Coside closes the item when it has no other open work.
+Set `COOP_COSIDE_WEB_URL` to Coside’s web origin so **View in Coside** opens
+the linked chat on the device you’re using.
+
 ## Migrate from Codigest
 
 Coop can open a copy of your Codigest dataset, including its inboxes, items, drafts, queue, and local Git history. The original stays available as a backup.
@@ -74,7 +83,7 @@ Choose a verified provider as the inbox’s orchestrator. **New headless session
 
 For approved tasks, the orchestrator chooses a project thread, a Codex subagent, or a simple direct response. Work requiring a connected source can go to the review or agent queue. The item history shows the handoff, agent messages, and elapsed time. After a Codex turn, review the result before marking the task done.
 
-Coop discovers local Git checkouts directly under `~/Repositories` and includes its own checkout when run from source. Set `COOP_REPOSITORIES_DIR` to change the discovery directory, or to an empty value to skip scanning it. Name the repository in a development request or put the item in a folder named for the project. An explicit work target takes precedence over the folder. Codex work threads can search public documentation and read relevant local repositories for reference. Project edits stay in the assigned checkout.
+Coop discovers local Git checkouts directly under `~/Repositories` or inside one level of grouping folders. It also includes its own checkout when run from source. Set `COOP_REPOSITORIES_DIR` to change the discovery directory, or to an empty value to skip scanning it. Name the repository in a development request or put the item in a folder named for the project. An explicit work target takes precedence over the folder. Codex work threads can search public documentation and read relevant local repositories for reference. Project edits stay in the assigned checkout.
 
 For a running Coop instance with one Tailnet host in `COOP_ALLOWED_HOSTS`, ask Coop to “Deploy the Coop frontend to Tailnet,” or include “and deploy it to Tailnet” in a frontend change request. The project worker prepares a tested frontend build, then the release worker activates it on the existing instance. A finished run with a staged release still pending has an **Awaiting deploy** task beneath it. Use **Deploy** to publish and verify the staged build, **Done** to record a deployment you completed, or **Dismiss** to close the task. A failed verification restores the previous frontend. Backend releases require a separate rollout.
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { allInboxesId, inboxPath, inboxRoute, itemPath, readRoute } from "./routes.js"
+import { cosideUrl, allInboxesId, inboxPath, inboxRoute, itemPath, readRoute } from "./routes.js"
 
 const routeAt = (url) => readRoute(new URL(url, "https://coop.example"))
 
@@ -30,4 +30,15 @@ test("the app shell route leaves API requests, assets, and unrelated paths alone
     assert.deepEqual(routeAt(path), { invalid: true })
   }
   assert.deepEqual(routeAt("/inboxes/personal/items/%C0"), { invalid: true })
+})
+
+test("Coside chat links use its configured web origin and encode the saved chat key", () => {
+  const key = "codex:a/b"
+  const base = "https://preview.example.ts.net:8819"
+  assert.equal(cosideUrl(base), base)
+  assert.equal(cosideUrl(base, key), base + "/?chat=codex%3Aa%2Fb")
+  assert.equal(cosideUrl("http://127.0.0.1:4319", key), "http://127.0.0.1:4319/?chat=codex%3Aa%2Fb")
+  for (const invalid of [undefined, "codex://threads/1", "http://example.com", "https://user@example.com", base + "/other"]) {
+    assert.equal(cosideUrl(invalid, key), undefined)
+  }
 })

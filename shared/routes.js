@@ -31,3 +31,14 @@ export function readRoute({ pathname, search }) {
     return { invalid: true }
   }
 }
+
+export function cosideUrl(value, chatKey) {
+  let url
+  try { url = new URL(value) } catch { return undefined }
+  const local = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  if ((!local && url.protocol !== "https:") || url.username || url.password ||
+    url.pathname !== "/" || url.search || url.hash) return undefined
+  if (!chatKey) return url.origin
+  url.searchParams.set("chat", chatKey)
+  return url.href
+}
