@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
-import { chromeReviewItems } from "./chrome-source-review.js"
+import { chromeReviewItems, runChromeSourceReview } from "./chrome-source-review.js"
 import { ingest, patchItem } from "./digest.js"
 import { claimSource, finishSource } from "./source-sync.js"
 
@@ -10,6 +13,36 @@ const message = { url, author: "Fixture", body: "Could you check the copy?", dat
 const proposed = { caseId: "", url, title: "Check the copy", disposition: "Must act", summary: "A direct request needs review.",
   reviewReplyId: "", messages: [message] }
 const work = { source: "slack", outstanding: [], contextReviews: [] }
+
+test("paired source reviews launch in the background without a tab group", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "coop-source-launch-"))
+  const binary = join(directory, "fake-codex.mjs")
+  const previousBinary = process.env.COOP_CODEX_BIN
+  t.after(() => {
+    rmSync(directory, { recursive: true, force: true })
+    if (previousBinary === undefined) delete process.env.COOP_CODEX_BIN
+    else process.env.COOP_CODEX_BIN = previousBinary
+  })
+  writeFileSync(binary, `#!/usr/bin/env node
+import assert from "node:assert/strict"
+import { writeFileSync } from "node:fs"
+const settings = process.argv.find((arg) => arg.startsWith("mcp_servers="))
+const args = JSON.parse(settings.match(/args=(\\[[^\\]]*\\])/)[1])
+const enabledTools = JSON.parse(settings.match(/enabled_tools=(\\[[^\\]]*\\])/)[1])
+assert.ok(args.includes("--extension"))
+assert.equal(args[args.indexOf("--profile-dir-name") + 1], "Profile 9")
+assert.ok(args.includes("--background"))
+assert.ok(args.includes("--no-tab-group"))
+assert.equal(process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, "fixture-token")
+assert.deepEqual(enabledTools, ["browser_navigate", "browser_snapshot", "browser_wait_for"])
+writeFileSync(process.argv[process.argv.indexOf("--output-last-message") + 1], JSON.stringify({ success: true, summary: "Checked Slack.", items: [] }))
+console.log(JSON.stringify({ type: "item.completed", item: { type: "mcp_tool_call", server: "coop_chrome", tool: "browser_snapshot", status: "completed" } }))
+`, { mode: 0o700 })
+  process.env.COOP_CODEX_BIN = binary
+  const report = await runChromeSourceReview({ ...work, inbox: { name: "Fixture" } },
+    { directory: "Profile 9", token: "fixture-token" }, AbortSignal.timeout(5000))
+  assert.deepEqual(report, { success: true, summary: "Checked Slack.", items: [] })
+})
 
 test("a paired source review uses stable linked evidence and reuses a previously ingested case", () => {
   const [prepared] = chromeReviewItems([proposed], work, [])

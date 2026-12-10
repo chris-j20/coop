@@ -114,6 +114,14 @@ function originalThread(item, body, source, coverage) {
   return links.size === 1 ? links.values().next().value : undefined
 }
 
+export function delegationSource(item, request, task, coverage) {
+  for (const body of [request, task]) {
+    const links = linksIn(body).map((url) => threadReviewLink(url.href)).filter((link) => link?.source)
+    if (links.length) return links.length === 1 ? links[0] : undefined
+  }
+  return item && originalThread(item, "", undefined, coverage)
+}
+
 export function pastedThreadLink(item) {
   return Boolean(typeof item.replies?.at(-2)?.threadReviewRequest === "string" && /^https?:\/\/\S+$/i.test(item.replies.at(-1).body.trim()))
 }

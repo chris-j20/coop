@@ -59,7 +59,7 @@ ${JSON.stringify({ inbox: work.inbox.name, source: work.source, since: work.sinc
     browserGuidance: work.browserAccess?.guidance, guidance: work.guidance,
     outstanding: work.outstanding.map((item) => caseContext(item, work.source)),
     contextReviews: work.contextReviews.map((item) => caseContext(item, work.source)) })}`
-  const chrome = chromeAgentOptions(connection, { background: false, enabledTools: sourceReviewTools })
+  const chrome = chromeAgentOptions(connection, { noTabGroup: true, enabledTools: sourceReviewTools })
   const { response, usedChrome } = await runAgentTurn({ provider: "chatgpt" }, prompt, schema, signal, [], chrome)
   const summary = text(response.summary, 3000, "Source review summary")
   requireValue(typeof response.success === "boolean" && Array.isArray(response.items), "The Chrome worker did not return a valid source report.")

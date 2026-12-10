@@ -75,9 +75,9 @@ export function loadProjects(directory, checkout, repositories = process.env.COO
 }
 
 const routeSchema = {
-  type: "object", additionalProperties: false, required: ["route", "projectId", "note"],
+  type: "object", additionalProperties: false, required: ["route", "projectId", "note", "readOriginal"],
   properties: { route: { type: "string", enum: ["project", "tailnet-release", "subagent", "browser", "direct", "clarify", "queue"] },
-    projectId: { type: "string" }, note: { type: "string" } },
+    projectId: { type: "string" }, note: { type: "string" }, readOriginal: { type: "boolean" } },
 }
 
 export function delegationPrompt(action, context, projects, tailnetRelease) {
@@ -93,6 +93,7 @@ export function delegationPrompt(action, context, projects, tailnetRelease) {
 ${releaseProject ? `Choose tailnet-release with project ID ${JSON.stringify(releaseProject.id)} for an explicit request to deploy this running Coop frontend to its existing Tailnet service. This includes combined requests to implement a frontend change and deploy it. The project worker implements the requested change, if any, then prepares and hands back the build. If another app, a backend restart, an external release, or conditions not met by running the build and tests are requested, use clarify and explain the limitation.` : "The tailnet-release route is unavailable for this request."}
 For repository work, choose project and use exactly one available project ID. Match the repository name, checkout name, or ID. The item and its folder are context. For repository work with no explicit target, use the matching project named by the item's folder when it identifies one. An explicit work target overrides the folder.
 Choose the repository where the actual work belongs. A repository mentioned as an example, read-only fixture, or reference does not make this a cross-project change. For example, fixing an issue in the dashboard using the sample app as a test case is work in the dashboard. Ask to split the task only if it actually requires changes in multiple repositories. If you still cannot identify one available target, choose clarify and ask a specific question. Never guess a path.
+For a project or subagent task, set readOriginal to true when the approved task depends on identifying facts from an explicitly linked record or the item's original source and the approved task does not already give those facts. For example, fixing the specific dependency alert named in a digest requires reading that digest first if the package and version are missing. Saved item text may be a preview. Keep the project or subagent route for the work itself. Set readOriginal to false for other tasks.
 ${context.browserAvailable ? "For a read-only investigation in a signed-in website, such as inspecting a Firebase Crashlytics report, choose browser. The Chrome agent uses the inbox’s browser guidance. Choose queue for sending messages or making other external changes." : "Choose queue for tasks that require a connected account or external changes."}
 For substantive investigation, scripting, or long-running work outside a project that does not require a signed-in website, choose subagent. Choose queue for work requiring permissions beyond the available agents. Choose direct only if the simple one-off request can be completed from the supplied text, and give the actual result in note. Never claim work happened if no action ran. If the task requires a person, choose clarify and say what they need to do. Use an empty projectId unless selecting project or tailnet-release.
 Available projects: ${JSON.stringify(targets)}
@@ -129,7 +130,7 @@ export async function activateStagedRelease({ actionId, release, signal, update,
     events: add(current.delegation.events, "handoff", result) } }))
 }
 
-export async function delegateAction({ action, context = {}, provider, projects, codexReady, signal, update, demo, tailnetRelease, automaticTailnetRelease, attachmentDirectory }) {
+export async function delegateAction({ action, context = {}, source, readSource, provider, projects, codexReady, signal, update, demo, tailnetRelease, automaticTailnetRelease, attachmentDirectory }) {
   const progress = (change, type, text, id, findings) => update((current) => ({ ...current, delegation: { ...current.delegation, ...change,
     events: add(current.delegation.events, type, text, id) } }), findings)
   const finish = (status, result, { findings, ...extra } = {}) => update((current) => {
@@ -162,6 +163,16 @@ export async function delegateAction({ action, context = {}, provider, projects,
       return finish("needs-review", project || route.route === "subagent"
         ? "Enable and verify ChatGPT in Agents to run this task with Codex." : "Coop couldn’t match this task to a local project.", { retryable: true })
     }
+    let evidence
+    if (route.readOriginal) {
+      if (!source) return finish("needs-review", "Coop couldn’t identify the exact original source. Add its link or the relevant source text to the task and try again.", { retryable: true })
+      if (!source.source) return finish("needs-review", "Coop can’t read the linked record through this inbox’s connected sources. Add the relevant source text to the task and try again.", { retryable: true })
+      progress({}, "handoff", "Checking the original source before handing off to Codex")
+      const { result, retryable } = await readSource({ title: action.title, body: action.body, itemTitle: context.itemTitle, source: source.source, sourceUrl: source.url }, signal)
+      signal.throwIfAborted()
+      if (retryable) return finish("needs-review", `Coop couldn’t verify the full original source for this task. ${result}`, { retryable: true })
+      evidence = { url: source.url, verifiedDetails: result }
+    }
     const scratch = project ? null : await mkdtemp(join(tmpdir(), "coop-subagent-"))
     try {
       const cwd = await realpath(project ? project.path : scratch)
@@ -175,7 +186,7 @@ export async function delegateAction({ action, context = {}, provider, projects,
       if (output) await mkdir(output, { mode: 0o700 })
       progress(project ? { route: "project", project: project.name } : { route: "subagent" }, "handoff",
         project ? `Handing off to Codex in ${project.name}` : "Coop handed the task to Codex")
-      const result = await runCodexWork({ cwd, title: action.title || "Coop task", body: action.body, project: Boolean(project), staging, output, signal,
+      const result = await runCodexWork({ cwd, title: action.title || "Coop task", body: action.body, evidence, project: Boolean(project), staging, output, signal,
         onThread(threadId) {
           started = true
           progress({ threadId }, "thread", `Opened a Codex thread in ${project.name}`)

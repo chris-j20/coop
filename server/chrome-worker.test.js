@@ -35,7 +35,8 @@ test("Chrome worker keeps pairing credentials out of its arguments and exposes s
   const token = "private-fixture-token"
   const options = chromeAgentOptions({ directory: "Profile 9", token })
   assert.match(options.settings, /"--profile-dir-name","Profile 9"/)
+  assert.match(options.settings, /"--background"/)
   assert.match(options.settings, /"browser_snapshot"/)
-  assert.doesNotMatch(options.settings, /browser_run_code|browser_evaluate|browser_file_upload|private-fixture-token/)
+  assert.doesNotMatch(options.settings, /--no-tab-group|browser_run_code|browser_evaluate|browser_file_upload|private-fixture-token/)
   assert.equal(options.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN, token)
 })

@@ -17,7 +17,7 @@ import { browserTaskActive, claimBrowserTask, expireBrowserTasks, finishBrowserT
 import { chromePairing, openChromeConnections, runChromeInvestigation, verifyChromeConnection } from "./chrome-worker.js"
 import { agentSessionId, hasAgentSession, runAgentTurn, verifyAgent } from "./agents.js"
 import { chromeReviewItems, runChromeSourceReview } from "./chrome-source-review.js"
-import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, demoCoordinator, pastedThreadLink } from "./coordinator.js"
+import { applyCoordinatorResult, claimQueuedTask, coordinatorPrompt, coordinatorSchema, coordinatorTasks, delegationSource, demoCoordinator, pastedThreadLink } from "./coordinator.js"
 import { activateStagedRelease, delegateAction, loadProjects } from "./delegation.js"
 import { applyInboxResult, inboxPrompt, inboxSchema } from "./inbox-coordinator.js"
 import { actionIsReady, addActionNextSteps, addContextReply, addItemTask, addManual, addManualTask, addRunFindings, cancelAction, cosideTodos, dismissContextReview, dismissDraft, dismissProcessed, dismissTask, enrichManual, enrichmentWork, event, expireSchedules, finishAction, finishManually, folderIdFor, ingest, makeAction, moveItem, now, patchItem, recordReview, recoverOpeningRequests, requireValue, resolveDelegationReview, resolveDeployment, reviewSources, scheduleTask, text, updateCosideTodo } from "./digest.js"
@@ -864,6 +864,30 @@ function runDelegatedWork(inbox, actionId, run) {
     .finally(() => delegatedRuns.delete(actionId))
 }
 
+async function readDelegationSource(inbox, work, signal) {
+  signal.throwIfAborted()
+  const state = inbox.get()
+  const blocked = (result) => ({ result, retryable: true })
+  if (state.sourceCoverage && !state.sourceCoverage[work.source]?.enabled) return blocked("Enable the original source in this inbox’s Settings → Sources.")
+  const connection = chromeConnections.get(inbox.info.id, state.browserAccess?.profile)
+  if (!connection) return blocked("Pair this inbox’s Chrome profile in Settings → Sources, or add the relevant source text to the task.")
+  if (chromeRun || inboxes.list().some(({ id }) => {
+    const current = inboxes.get(id).get()
+    return sourceReviewActive(current) || browserTaskActive(current)
+  })) return blocked("The paired Chrome profile is busy with another review. Try again when it finishes.")
+  const controller = new AbortController()
+  chromeRun = controller
+  try {
+    return await runChromeInvestigation({ ...work, kind: "delegation-source", browserAccess: state.browserAccess,
+      advice: state.sourceCoverage?.[work.source]?.advice }, connection, AbortSignal.any([controller.signal, signal]))
+  } catch {
+    return blocked("The paired Chrome profile couldn’t read the linked original record. Check the account or add the relevant source text to the task.")
+  } finally {
+    chromeRun = undefined
+    startPendingChromeTask()
+  }
+}
+
 function startDelegation(inbox, action, provider) {
   const snapshot = inbox.get()
   const item = snapshot.items.find(({ id }) => id === action.itemId)
@@ -873,7 +897,8 @@ function startDelegation(inbox, action, provider) {
   const context = { itemTitle: item?.title, folder: folder?.path, request: request?.body, approvedProposal: action.delegation.approvedProposal,
     browserAvailable: Boolean(snapshot.browserAccess?.profile) }
   runDelegatedWork(inbox, action.id, async (signal, update) => {
-    await delegateAction({ action, context, provider, projects: localProjects(), tailnetRelease,
+    await delegateAction({ action, context, source: delegationSource(item, request?.body, action.body, snapshot.sourceCoverage),
+      readSource: (work, signal) => readDelegationSource(inbox, work, signal), provider, projects: localProjects(), tailnetRelease,
       attachmentDirectory: store.folder,
       automaticTailnetRelease: () => store.get().automaticTailnetRelease === true,
       codexReady: () => Boolean(activeConnection({ provider: "chatgpt" })), signal, update, demo: demoMode })
